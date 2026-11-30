@@ -31,12 +31,16 @@ Desktop workspaces · red / blue / both · Parallel Goals · Knowledge base · M
   </tr>
 </table>
 
-<table width="100%">
-  <tr>
-    <td width="80" align="center" valign="middle"><a href="https://mozhenzhen.com/go/open-reverselab"><img src="assets/sponsors/mozhenzhen-icon.png" width="64" height="64" alt="Mozhenzhen"></a></td>
-    <td valign="middle"><strong>Partner pick: <a href="https://mozhenzhen.com/go/open-reverselab">Mozhenzhen</a>.</strong> Check Mozhenzhen before buying AI. Compare 2,000+ models across 350K+ listings, verify models and read user reviews, all for free.</td>
-  </tr>
-</table>
+<p align="center">
+  <a href="https://mozhenzhen.com/go/open-reverselab">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/mozhenzhen-banner-en-dark.png">
+      <img src="assets/sponsors/mozhenzhen-banner-en-light.png" alt="模真真 Mozhenzhen — AI price comparison and model verification" width="1200">
+    </picture>
+  </a>
+</p>
+
+<p><strong><a href="https://mozhenzhen.com/go/open-reverselab">模真真 Mozhenzhen</a></strong>：买 AI 别花冤枉钱！比价、验真、查降智免费查（Stop overpaying for AI — compare prices &amp; verify models free at <a href="https://mozhenzhen.com/go/open-reverselab">mozhenzhen.com</a>）</p>
 
 <p align="center"><sub>Sponsor details and ways to support the project: <a href="SPONSORS.md">SPONSORS.md</a></sub></p>
 
