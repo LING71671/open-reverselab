@@ -150,3 +150,33 @@ test("evidence fallback requires a saved, explicitly selected alternative and us
   await assert.rejects(restored.complete(messages, { providerId: "" }), /不存在/);
   assert.equal(requests.length, 1);
 });
+
+test("execution fallback requires a saved, explicitly selected alternative with a model and clears on activation or removal", async t => {
+  const { llmService, LlmService } = await load(t);
+  const first = { id: "first", name: "First", baseUrl: "https://first.example.test/v1", model: "first-model", apiKey: "fixture-first" };
+  const second = { id: "second", name: "Second", baseUrl: "https://second.example.test/v1", model: "", apiKey: "fixture-second" };
+  llmService.addProvider(first);
+  llmService.addProvider(second, false);
+  assert.equal(llmService.getExecutionFallbackProviderId(), "");
+  assert.equal(llmService.getExecutionFallback(), undefined);
+  assert.throws(() => llmService.setExecutionFallbackProviderId(first.id));
+  assert.throws(() => llmService.setExecutionFallbackProviderId("missing"));
+  llmService.setExecutionFallbackProviderId(second.id);
+  assert.equal(llmService.getExecutionFallbackProviderId(), second.id);
+  assert.equal(llmService.getExecutionFallback(), undefined, "backup without model is not dispatched");
+  llmService.addProvider({ ...second, model: "second-model" }, false);
+  const restored = new LlmService();
+  assert.equal(restored.getExecutionFallbackProviderId(), second.id);
+  assert.deepEqual(restored.getExecutionFallback(), {
+    model: "second-model",
+    provider: { id: "second", name: "Second", baseUrl: "https://second.example.test/v1", apiKey: "fixture-second" },
+  });
+  restored.setActiveProviderId(second.id);
+  assert.equal(restored.getExecutionFallbackProviderId(), "");
+  restored.setActiveProviderId(first.id);
+  assert.equal(restored.getExecutionFallbackProviderId(), "");
+  restored.setExecutionFallbackProviderId(second.id);
+  restored.removeProvider(second.id);
+  assert.equal(restored.getExecutionFallbackProviderId(), "");
+  assert.equal(restored.getExecutionFallback(), undefined);
+});

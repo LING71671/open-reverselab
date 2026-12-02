@@ -93,9 +93,14 @@ export class HarnessPipeline {
         (budget.maxTokens !== undefined && (!Number.isSafeInteger(budget.maxTokens) || budget.maxTokens <= 0))) {
       throw new Error("Optional run limits must be positive; tokens must be an integer");
     }
+    const executionFallback = initialState.modelSnapshot ? undefined : llmService.getExecutionFallback();
     const modelSnapshot = initialState.modelSnapshot || {
       model: llmService.getModel(),
       provider: { id: llmService.getActiveProviderId(), name: llmService.getActiveProvider()?.name || "Custom", baseUrl: llmService.getBaseUrl(), apiKey: llmService.getApiKey() },
+      ...(executionFallback ? {
+        fallback: executionFallback,
+        fallbackGuard: () => llmService.getExecutionFallbackProviderId() === executionFallback.provider.id,
+      } : {}),
     };
     // Resolve once before splitting both tracks. Superseding/disabling a pack
     // cannot change the catalog or network used by an in-flight Goal.

@@ -4,7 +4,7 @@ import { modelFetch, modelResponseError, usesNativeNetwork } from "../../../serv
 import { buildAnalysisMessages, estimateMessageTokens, refreshMcpTools } from "../analysisPrompt";
 import { parseAcceptancePlan } from "../goalVerifier";
 import { HealthFault } from "../../../core/contracts/health";
-import { canRetryModelRequest, recoverModelRequest } from "../modelRecovery";
+import { canRetryModelRequest, recoverModelRequest, type ModelTarget } from "../modelRecovery";
 
 export class LlmStreamStage implements PipelineStage {
   readonly id = "llm-stream";
@@ -24,14 +24,14 @@ export class LlmStreamStage implements PipelineStage {
       callbacks.onDiagnosticUpdate?.(diag);
       return;
     }
-    await recoverModelRequest(ctx, callbacks, signal => this.generate(ctx, callbacks, signal), {
+    await recoverModelRequest(ctx, callbacks, (signal, target) => this.generate(ctx, callbacks, signal, target), {
       id: `${ctx.sessionId}:${ctx.budget.attempts}:${this.id}`, title: this.name, agentId: this.id, parentId: ctx.state.lastStepId || null,
     });
   }
 
-  private async generate(ctx: PipelineContext, callbacks: PipelineCallbacks, requestSignal: AbortSignal): Promise<void> {
+  private async generate(ctx: PipelineContext, callbacks: PipelineCallbacks, requestSignal: AbortSignal, target?: ModelTarget): Promise<void> {
     const startTime = Date.now();
-    const activeProvider = ctx.state.modelSnapshot?.provider || llmService.getActiveProvider();
+    const activeProvider = target?.provider || ctx.state.modelSnapshot?.provider || llmService.getActiveProvider();
     let baseUrl =
       activeProvider?.baseUrl ||
       (import.meta.env.VITE_LLM_BASE_URL as string) ||
@@ -40,8 +40,8 @@ export class LlmStreamStage implements PipelineStage {
       ctx.state.globalBlocker = true;
       throw new Error("尚未配置模型服务");
     }
-    const apiKey = ctx.state.modelSnapshot ? activeProvider?.apiKey || "" : activeProvider?.apiKey || llmService.getApiKey();
-    const model = ctx.state.modelSnapshot?.model || llmService.getModel();
+    const apiKey = target || ctx.state.modelSnapshot ? activeProvider?.apiKey || "" : activeProvider?.apiKey || llmService.getApiKey();
+    const model = target?.model || ctx.state.modelSnapshot?.model || llmService.getModel();
 
     // In dev mode, route through Vite proxy to avoid CORS preflight issues
     if (

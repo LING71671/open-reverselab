@@ -122,6 +122,7 @@ export class LlmService {
     if (this.providers.some((p) => p.id === id)) {
       this.activeProviderId = id;
       if (localStorage.getItem("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
+      if (localStorage.getItem("reverselab_execution_fallback_provider") === id) this.setExecutionFallbackProviderId("");
       localStorage.setItem("reverselab_active_provider_id", id);
       localStorage.setItem("reverselab_model", this.getModel());
     }
@@ -143,6 +144,7 @@ export class LlmService {
   public removeProvider(id: string): void {
     this.providers = this.providers.filter((p) => p.id !== id);
     if (localStorage.getItem("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
+    if (localStorage.getItem("reverselab_execution_fallback_provider") === id) this.setExecutionFallbackProviderId("");
     this.saveProviders();
     if (this.activeProviderId === id) {
       this.activeProviderId = this.providers[0]?.id || "";
@@ -186,6 +188,25 @@ export class LlmService {
   public setEvidenceFallbackProviderId(id: string): void {
     if (id && (id === this.activeProviderId || !this.providers.some(p => p.id === id))) throw new Error("请选择其他已保存的提供商");
     localStorage.setItem("reverselab_evidence_fallback_provider", id);
+  }
+
+  public getExecutionFallbackProviderId(): string {
+    const id = localStorage.getItem("reverselab_execution_fallback_provider");
+    return id && id !== this.activeProviderId && this.providers.some(p => p.id === id) ? id : "";
+  }
+
+  public setExecutionFallbackProviderId(id: string): void {
+    if (id && (id === this.activeProviderId || !this.providers.some(p => p.id === id))) throw new Error("请选择其他已保存的提供商");
+    localStorage.setItem("reverselab_execution_fallback_provider", id);
+  }
+
+  public getExecutionFallback(): { provider: ProviderConfig; model: string } | undefined {
+    const id = this.getExecutionFallbackProviderId();
+    if (!id) return undefined;
+    const provider = this.providers.find(p => p.id === id);
+    const model = this.getModel(id);
+    if (!provider?.baseUrl || !model) return undefined;
+    return { model, provider: { id: provider.id, name: provider.name, baseUrl: provider.baseUrl, apiKey: provider.apiKey || "" } };
   }
 
   public getBaseUrl(): string {

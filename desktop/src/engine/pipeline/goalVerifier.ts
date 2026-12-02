@@ -60,7 +60,7 @@ export async function verifyGoalWithModel(
   callbacks.onToolCall?.({ id: toolId, tool: "goal_verifier", title: `${ctx.track} · Goal verification`, status: "running" });
   let response;
   try {
-    response = await recoverModelRequest(ctx, callbacks, async signal => {
+    response = await recoverModelRequest(ctx, callbacks, async (signal, target) => {
       if (ctx.state.refreshTokenBudget) ctx.budget.maxTokens = ctx.state.refreshTokenBudget();
       const remaining = Math.floor(ctx.budget.maxTokens - ctx.budget.tokensUsed);
       if (remaining <= inputEstimate + 64) {
@@ -76,8 +76,8 @@ export async function verifyGoalWithModel(
         temperature: 0,
         timeoutMs: Number.isFinite(ctx.budget.monotonicDeadline) ? Math.max(1, ctx.budget.monotonicDeadline - performance.now()) : undefined,
         signal,
-        provider: ctx.state.modelSnapshot?.provider,
-        model: ctx.state.modelSnapshot?.model,
+        provider: target?.provider ?? ctx.state.modelSnapshot?.provider,
+        model: target?.model ?? ctx.state.modelSnapshot?.model,
       });
       const actualUsage = result.usage?.totalTokens;
       ctx.budget.tokensUsed = previousTokens + (actualUsage && actualUsage > 0 ? actualUsage : inputEstimate + Math.ceil(new TextEncoder().encode(result.content).length / 3));

@@ -74,6 +74,7 @@ function ModelPane({ active }: { active: boolean }) {
   const [error, setError] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [fallbackId, setFallbackId] = useState(llmService.getEvidenceFallbackProviderId());
+  const [executionFallbackId, setExecutionFallbackId] = useState(llmService.getExecutionFallbackProviderId());
   const lastSavedModel = useRef(llmService.getModel());
   useEffect(() => {
     if (!active) return;
@@ -81,6 +82,7 @@ function ModelPane({ active }: { active: boolean }) {
     if (saved !== lastSavedModel.current) { setModel(saved); lastSavedModel.current = saved; }
     setModels(llmService.getCachedModels(providerId));
     setFallbackId(llmService.getEvidenceFallbackProviderId());
+    setExecutionFallbackId(llmService.getExecutionFallbackProviderId());
   }, [active]);
   const selectProvider = (id: string) => {
     const provider = llmService.getProviders().find(item => item.id === id);
@@ -130,6 +132,12 @@ function ModelPane({ active }: { active: boolean }) {
       <div className="settings-feedback" aria-live="polite">{error ? <p className="field-error" role="alert">{error}</p> : <p role="status">{result}</p>}</div>
       <footer className="settings-actions"><button type="button" className="secondary-button" onClick={() => void request("test")} disabled={Boolean(pending)}>{pending === "test" && <Loader2 size={14} className="loading-spinner" />}{pending === "test" ? "正在连接" : "保存并测试"}</button><button className="primary-button" type="submit" disabled={Boolean(pending)}>保存</button></footer>
     </form>
+    <label>执行备用提供商<Select label="执行备用提供商" value={executionFallbackId || "none"} options={[{ value: "none", label: "无" }, ...providers.filter(p => p.id !== llmService.getActiveProviderId()).map(p => ({ value: p.id, label: p.name }))]} onChange={value => {
+      const id = value === "none" ? "" : value;
+      llmService.setExecutionFallbackProviderId(id);
+      setExecutionFallbackId(id);
+    }} /></label>
+    <small>Goal 规划或独立核验遇到临时故障（如 502、限流或断连）时，将把当前请求上下文发送给该备用提供商。</small>
     <label>证据复核备用提供商<Select label="证据复核备用提供商" value={fallbackId || "none"} options={[{ value: "none", label: "无" }, ...providers.filter(p => p.id !== llmService.getActiveProviderId()).map(p => ({ value: p.id, label: p.name }))]} onChange={value => {
       const id = value === "none" ? "" : value;
       llmService.setEvidenceFallbackProviderId(id);

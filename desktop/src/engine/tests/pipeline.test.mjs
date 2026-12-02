@@ -1406,3 +1406,123 @@ test("saved evidence review only sends observed summaries to the explicitly sele
     assert.deepEqual(requests, []);
   } finally { Object.assign(llmService, original); }
 });
+
+test("planning fails over immediately to the configured execution backup provider on 502 without leaking primary credentials", async t => {
+  recoveryBrowser(t);
+  const primary = { id: "primary", name: "Primary", baseUrl: "https://primary.example.test/v1", apiKey: "primary-secret" };
+  const backup = { id: "backup", name: "Backup", baseUrl: "https://backup.example.test/v1", apiKey: "backup-secret" };
+  const calls = [], events = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = modelRequest(input, init);
+    const body = await request.json();
+    calls.push({ url: request.url, auth: request.headers.get("authorization"), model: body.model });
+    if (request.url.startsWith(primary.baseUrl)) return new Response("Upstream unavailable", { status: 502 });
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: "backup plan" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  const ctx = context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } } } });
+  await new LlmStreamStage().execute(ctx, { onHealthEvent: event => events.push(event) });
+  assert.equal(ctx.state.fullContent, "backup plan");
+  assert.equal(ctx.llmTelemetry.provider, "Backup");
+  assert.equal(ctx.llmTelemetry.model, "backup-model");
+  assert.deepEqual(calls, [
+    { url: "https://primary.example.test/v1/chat/completions", auth: "Bearer primary-secret", model: "primary-model" },
+    { url: "https://backup.example.test/v1/chat/completions", auth: "Bearer backup-secret", model: "backup-model" },
+  ]);
+  assert.ok(events.some(event => event.layer === "model" && event.status === "degraded" && event.recovery === "alternate"));
+  assert.ok(events.some(event => event.layer === "model" && event.status === "healthy" && event.recovery === "alternate"));
+});
+
+test("pipeline snapshots llmService execution fallback and honors live revocation", async t => {
+  recoveryBrowser(t);
+  const primary = { id: "p-live", name: "Primary", baseUrl: "https://primary.example.test/v1", apiKey: "primary-secret", model: "primary-model" };
+  const backup = { id: "b-live", name: "Backup", baseUrl: "https://backup.example.test/v1", apiKey: "backup-secret", model: "backup-model" };
+  const methods = ["getModel", "getActiveProviderId", "getActiveProvider", "getBaseUrl", "getApiKey", "getExecutionFallback", "getExecutionFallbackProviderId"];
+  const original = Object.fromEntries(methods.map(key => [key, llmService[key]]));
+  let activeFallbackId = backup.id;
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = modelRequest(input, init);
+    urls.push(request.url);
+    if (request.url.startsWith(primary.baseUrl)) return new Response("Upstream unavailable", { status: 502 });
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: "backup recovered" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  try {
+    llmService.getModel = () => primary.model;
+    llmService.getActiveProviderId = () => primary.id;
+    llmService.getActiveProvider = () => primary;
+    llmService.getBaseUrl = () => primary.baseUrl;
+    llmService.getApiKey = () => primary.apiKey;
+    llmService.getExecutionFallback = () => activeFallbackId ? { model: backup.model, provider: { id: backup.id, name: backup.name, baseUrl: backup.baseUrl, apiKey: backup.apiKey } } : undefined;
+    llmService.getExecutionFallbackProviderId = () => activeFallbackId;
+
+    const pipeline = new HarnessPipeline([new LlmStreamStage()]);
+    const result = await pipeline.run("fixture.bin", "inspect", [], {}, undefined, "live-fallback", "blue", {}, { knowledgeSnapshot: true });
+    assert.equal(result.llmTelemetry.provider, "Backup");
+    assert.equal(result.llmTelemetry.model, "backup-model");
+    assert.deepEqual(urls, [
+      "https://primary.example.test/v1/chat/completions",
+      "https://backup.example.test/v1/chat/completions",
+    ]);
+    assert.equal(result.state.modelSnapshot.fallbackGuard(), true);
+    activeFallbackId = "";
+    assert.equal(result.state.modelSnapshot.fallbackGuard(), false);
+  } finally { Object.assign(llmService, original); }
+});
+
+test("verification fails over on 502 without replaying tools, and respects revocation, auth errors and double-502 backoff", async t => {
+  const browser = recoveryBrowser(t);
+  const primary = { id: "primary", name: "Primary", baseUrl: "https://primary.example.test/v1", apiKey: "primary-secret" };
+  const backup = { id: "backup", name: "Backup", baseUrl: "https://backup.example.test/v1", apiKey: "backup-secret" };
+  let executions = 0;
+  const seenProviders = [];
+  t.mock.method(nativeBridge, "execPython", async () => { executions++; return { success: true, stdout: "observed fixture", stderr: "" }; });
+  t.mock.method(nativeBridge, "saveReport", async () => ({ status: "saved" }));
+  t.mock.method(llmService, "complete", async (_messages, options) => {
+    seenProviders.push({ id: options.provider.id, model: options.model });
+    if (options.provider.id === "primary") throw Object.assign(new Error("LLM Error 502: Upstream unavailable"), { status: 502 });
+    return { content: JSON.stringify({ status: "verified", reason: "observed", checks: [{ id: "C1", passed: true, evidenceRef: "execution.stdout", evidenceQuote: "observed fixture" }] }), usage: { totalTokens: 20 } };
+  });
+  const pipeline = new HarnessPipeline([stage("prepare", async ctx => {
+    ctx.state.fullContent = '```goal-plan\n' + JSON.stringify({ checks: [{ id: "C1", criterion: "observe", expected: "fixture" }] }) + '\n```\n```python\nread_fixture()\n```';
+  }), new ForensicsDeliverablesStage()]);
+  const result = await pipeline.run("fixture.txt", "inspect fixture", [], {}, undefined, "fallback-verifier", "blue", {}, {
+    knowledgeSnapshot: true,
+    modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } },
+  });
+  assert.equal(result.runProgress.status, "completed", result.runProgress.reason);
+  assert.equal(executions, 1);
+  assert.deepEqual(seenProviders, [{ id: "primary", model: "primary-model" }, { id: "backup", model: "backup-model" }]);
+
+  // Non-retryable 401 never fails over to backup
+  const authTargets = [];
+  await assert.rejects(recoverModelRequest(context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } } } }), {}, async (_signal, target) => {
+    authTargets.push(target.provider.id);
+    throw Object.assign(new Error("Unauthorized"), { status: 401 });
+  }, recoveryNode), /Unauthorized/);
+  assert.deepEqual(authTargets, ["primary"]);
+
+  // Revoking fallback mid-flight prevents sending requests to the revoked provider
+  let allowed = true;
+  const revokedTargets = [];
+  const revokedResult = await recoverModelRequest(context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" }, fallbackGuard: () => allowed } } }), {
+    onStepNode: step => { if (step.detail.includes("秒后重试")) browser.reconnect(); },
+  }, async (_signal, target) => {
+    revokedTargets.push(target.provider.id);
+    if (revokedTargets.length === 1) { allowed = false; throw Object.assign(new Error("Upstream unavailable"), { status: 502 }); }
+    return "recovered-on-primary";
+  }, recoveryNode);
+  assert.equal(revokedResult, "recovered-on-primary");
+  assert.deepEqual(revokedTargets, ["primary", "primary"]);
+
+  // If both primary and backup return 502, backoff runs and retries primary next
+  const doubleTargets = [];
+  const doubleResult = await recoverModelRequest(context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } } } }), {
+    onStepNode: step => { if (step.detail.includes("秒后重试")) browser.reconnect(); },
+  }, async (_signal, target) => {
+    doubleTargets.push(target.provider.id);
+    if (doubleTargets.length <= 2) throw Object.assign(new Error("Upstream unavailable"), { status: 502 });
+    return "primary-back";
+  }, recoveryNode);
+  assert.equal(doubleResult, "primary-back");
+  assert.deepEqual(doubleTargets, ["primary", "backup", "primary"]);
+});
