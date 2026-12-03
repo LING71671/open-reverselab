@@ -40,7 +40,7 @@ The generated NSIS installer and `.sig` are under `desktop/src-tauri/target/rele
 python scripts/misc/package_desktop_release.py package --installer <NSIS-EXE> --notes <release-notes.md>
 ```
 
-The packager checks the staged commit and version, source/build ordering, the installer's embedded `RELEASE.json`, and the signed version metadata. It requires 7-Zip to read installer resources.
+The packager uses Cargo to verify the installer bytes and signed version against the updater public key in the release commit. It then uses 7-Zip to check the embedded `RELEASE.json` against the staged commit and version. It checks source/build ordering and prepares all artifacts before replacing the release files. The discovery manifest is replaced last.
 
 ## Release assets
 

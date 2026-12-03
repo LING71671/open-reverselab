@@ -19,12 +19,13 @@ const I18nContext = createContext<I18nContextType | null>(null);
 
 export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(() => {
-    return (localStorage.getItem("reverselab_locale") as Locale) || "zh";
+    try { return localStorage.getItem("reverselab_locale") === "en" ? "en" : "zh"; }
+    catch { return "zh"; }
   });
 
   const setLocale = (l: Locale) => {
     setLocaleState(l);
-    localStorage.setItem("reverselab_locale", l);
+    try { localStorage.setItem("reverselab_locale", l); } catch { /* Retain the chosen locale for this session. */ }
   };
 
   useEffect(() => {

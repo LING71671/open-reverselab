@@ -3,11 +3,13 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import mermaid from "mermaid";
 import { Check, Copy } from "lucide-react";
+import { MarkdownImage } from "../kb/MarkdownViewer";
 
 mermaid.initialize({
   startOnLoad: false,
   theme: "dark",
-  securityLevel: "loose",
+  securityLevel: "strict",
+  suppressErrorRendering: true,
   fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
   themeVariables: {
     darkMode: true,
@@ -85,10 +87,7 @@ function MermaidBlock({ chart }: { chart: string }) {
           <Copy className="w-3 h-3" />
         </button>
       </div>
-      <div
-        className="w-full flex justify-center [&_svg]:max-w-full [&_svg]:h-auto"
-        dangerouslySetInnerHTML={{ __html: svg }}
-      />
+      <img alt="Mermaid diagram" className="max-w-full h-auto" src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`} />
     </div>
   );
 }
@@ -111,6 +110,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content }) =
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          img: MarkdownImage,
           h1: ({ children }) => (
             <h1 className="text-sm font-semibold text-zinc-100 font-mono mt-3 mb-1.5 pb-1 border-b border-zinc-800 flex items-center gap-1.5">
               <span className="w-1.5 h-3.5 bg-emerald-500 rounded-sm" />

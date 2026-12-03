@@ -26,6 +26,8 @@ The node editor validates addresses and credentials when you select **Done**. Sa
 
 ## Model reconnection
 
+Use the final API endpoint URL in Settings. Native requests follow same-origin redirects only. Browser preview stops at any redirect because the browser hides its destination. A blocked redirect ends the request and keeps the proxy available.
+
 While the application remains open, planning and independent verification retain their Goal context during temporary connection failures. The current card shows a reconnect message and stays active. Requests retry after 2, 4, 8, 16, then 30 seconds, with no retry-count limit; a provider's `Retry-After` is respected. An offline event interrupts a stalled request, and an online event wakes the connection wait. Known offline periods do not send model requests.
 
 An interrupted response is regenerated from the same request context. Partial plans are replaced, and only a completed response can proceed to execution. Verification retries retain the existing tool evidence and do not execute Python or MCP actions again. Authentication, quota, invalid-input, and proxy-configuration failures stop with their actual error.
@@ -40,7 +42,11 @@ This request goes to the current provider first. Model settings let you select a
 
 ## Data and failure handling
 
-Nodes and credentials are saved in local WebView storage, without OS-keychain encryption. They are not included in Goal prompts, reports, or workspace records. Child process output redacts configured proxy credentials; avoid printing sensitive environment variables from custom scripts. Node tests report only status and latency. Network errors use stable `PROXY_*` / `NETWORK_*` codes; see [error codes](ERROR_CODES.md).
+Model connection tests and failed inference requests report the numeric HTTP status. The client parses a valid `Retry-After` header into a delay. For HTTP 429 it inspects up to 8 KiB of the response for a structured quota or rate-limit code, waiting at most one second before releasing the stream. Free-form provider error text can include prompts or credentials and is discarded.
+
+Windows desktop encrypts each proxy password with the current user's Windows Data Protection API (DPAPI) before saving it in local WebView storage. Node names, addresses, usernames and routing policies remain readable. The desktop migrates legacy plaintext passwords on startup. If encryption or storage fails, the original configuration remains available and Settings offers a retry. If a password cannot be decrypted, other available nodes and system or direct policies continue to work. Restore or re-enter that node's password in Settings before using it.
+
+Browser preview and platforms without DPAPI retain passwords for the current session. Re-enter them after reopening. Credentials stay outside Goal prompts, reports and workspace records. Child process output redacts configured proxy credentials. Node tests report only status and latency. Network errors use stable `PROXY_*` / `NETWORK_*` codes; see [error codes](ERROR_CODES.md).
 
 Background performance warnings and optional remote diagnostics are configured separately in **Settings → Diagnostics**. See [Diagnostics](DIAGNOSTICS.md), or return to the [desktop guide](README.md).
 

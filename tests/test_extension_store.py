@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -557,6 +558,26 @@ def test_concurrent_process_installs_do_not_drop_records(tmp_path, monkeypatch):
         processes.append(process)
     for process in processes:
         process.wait(timeout=15)
-        assert process.returncode == 0, process.stderr.read()
-        assert json.loads(process.stdout.read())["ok"]
+        response = process.stdout.read()
+        assert process.returncode == 0, response or process.stderr.read()
+        assert json.loads(response)["ok"]
     assert {item["id"] for item in store.list()} == {"example.first", "example.second"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing")
+def test_registry_commit_survives_an_open_reader(tmp_path, monkeypatch):
+    path = tmp_path / "installed.json"
+    store_module._atomic_json(path, {"generation": 1})
+    replace = os.replace
+    with path.open("rb") as reader:
+        def replace_with_reader(source, destination):
+            try:
+                return replace(source, destination)
+            except PermissionError:
+                reader.close()
+                raise
+
+        monkeypatch.setattr(os, "replace", replace_with_reader)
+        store_module._atomic_json(path, {"generation": 2})
+        assert reader.closed
+    assert json.loads(path.read_bytes()) == {"generation": 2}

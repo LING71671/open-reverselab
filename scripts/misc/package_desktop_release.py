@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import argparse
-import base64
 from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -88,7 +89,7 @@ def package(installer: Path, notes: Path) -> None:
     if not binary.is_file() or not installer.is_file() or not signature.is_file():
         raise SystemExit('Build the signed NSIS installer before packaging.')
     source_extensions = {'.ts', '.tsx', '.rs', '.css', '.html', '.json', '.toml', '.lock', '.svg', '.png', '.ico'}
-    sources = [ROOT / name for name in git('ls-files', 'desktop').decode().splitlines()]
+    sources = [ROOT / name for name in git('ls-files', '-z', '--', 'desktop').decode().split('\0') if name]
     if any(path.suffix in source_extensions and path.stat().st_mtime > binary.stat().st_mtime for path in sources):
         raise SystemExit('Desktop source is newer than the binary. Rebuild before packaging.')
     # Tauri restores the original binary after patching an installer-specific copy,
@@ -98,39 +99,88 @@ def package(installer: Path, notes: Path) -> None:
     extractor = shutil.which('7z') or shutil.which('7zz')
     if not extractor:
         raise SystemExit('7-Zip is required to verify the installer runtime manifest.')
-    bundled_manifest = json.loads(subprocess.check_output([extractor, 'e', '-so', str(installer), 'runtime/RELEASE.json']))
-    if bundled_manifest != manifest:
-        raise SystemExit('Installer runtime manifest does not match the staged release.')
-    signed_text = base64.b64decode(signature.read_text(encoding='utf-8').strip()).decode('utf-8')
-    comments = [line.removeprefix('trusted comment: ') for line in signed_text.splitlines() if line.startswith('trusted comment: ')]
-    if len(comments) != 1 or f'version:{release_version}' not in comments[0].split('\t'):
-        raise SystemExit('Installer signature does not bind the release version.')
-    OUTPUT.mkdir(parents=True, exist_ok=True)
     filename = f'OpenReverseLab-v{release_version}-windows-x64-setup.exe'
-    shutil.copy2(installer, OUTPUT / filename)
-    shutil.copy2(signature, OUTPUT / (filename + '.sig'))
-    portable = OUTPUT / f'OpenReverseLab-v{release_version}-windows-x64.zip'
-    prefix = f'OpenReverseLab-{release_version}/'
-    with source_archive() as source, zipfile.ZipFile(portable, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as dest:
-        for name, raw in runtime_entries(source):
-            dest.writestr(prefix + 'runtime/' + name, raw)
-        dest.write(binary, prefix + 'OpenReverseLab.exe')
-        dest.write(STAGE / 'RELEASE.json', prefix + 'runtime/RELEASE.json')
-    latest = {
-        'version': release_version,
-        'notes': notes.read_text(encoding='utf-8').strip(),
-        'pub_date': datetime.now(timezone.utc).isoformat(),
-        'platforms': {'windows-x86_64': {
-            'signature': signature.read_text(encoding='utf-8').strip(),
-            'url': f'https://github.com/LING71671/open-reverselab/releases/download/v{release_version}/{filename}',
-        }},
-    }
-    (OUTPUT / 'latest.json').write_text(json.dumps(latest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    artifacts = [filename, filename + '.sig', portable.name, 'latest.json']
-    (OUTPUT / 'SHA256SUMS').write_text(''.join(
-        f'{hashlib.sha256((OUTPUT / name).read_bytes()).hexdigest()}  {name}\n' for name in artifacts
-    ), encoding='utf-8')
+    portable_name = f'OpenReverseLab-v{release_version}-windows-x64.zip'
+    artifacts = [filename, filename + '.sig', portable_name, 'latest.json']
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    with source_archive() as source, tempfile.TemporaryDirectory(dir=OUTPUT.parent) as temp:
+        staging = Path(temp)
+        bundle = staging / filename
+        sig = staging / (filename + '.sig')
+        shutil.copy2(installer, bundle)
+        shutil.copy2(signature, sig)
+        config = staging / 'tauri.conf.json'
+        config.write_bytes(source.read('desktop/src-tauri/tauri.conf.json'))
+        # Verify the exact bytes that will be published before inspecting the installer.
+        subprocess.run([
+            'cargo', 'run', '--quiet', '--locked', '--manifest-path', str(ROOT / 'desktop/src-tauri/Cargo.toml'),
+            '--example', 'verify_update_artifact', '--', str(bundle), str(sig), str(config), release_version,
+        ], check=True)
+        bundled_manifest = json.loads(subprocess.check_output([extractor, 'e', '-so', str(bundle), 'runtime/RELEASE.json']))
+        if bundled_manifest != manifest:
+            raise SystemExit('Installer runtime manifest does not match the staged release.')
+
+        prefix = f'OpenReverseLab-{release_version}/'
+        with zipfile.ZipFile(staging / portable_name, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as dest:
+            for name, raw in runtime_entries(source):
+                dest.writestr(prefix + 'runtime/' + name, raw)
+            dest.write(binary, prefix + 'OpenReverseLab.exe')
+            dest.writestr(prefix + 'runtime/RELEASE.json', json.dumps(manifest, indent=2) + '\n')
+        latest = {
+            'version': release_version,
+            'notes': notes.read_text(encoding='utf-8').strip(),
+            'pub_date': datetime.now(timezone.utc).isoformat(),
+            'platforms': {'windows-x86_64': {
+                'signature': sig.read_text(encoding='utf-8').strip(),
+                'url': f'https://github.com/LING71671/open-reverselab/releases/download/v{release_version}/{filename}',
+            }},
+        }
+        (staging / 'latest.json').write_text(json.dumps(latest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        sums = []
+        for name in artifacts:
+            with (staging / name).open('rb') as stream:
+                sums.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {name}\n')
+        (staging / 'SHA256SUMS').write_text(''.join(sums), encoding='utf-8')
+        install_artifacts(staging, [filename, sig.name, portable_name, 'SHA256SUMS', 'latest.json'])
     print(json.dumps({'version': release_version, 'commit': commit, 'artifacts': artifacts + ['SHA256SUMS']}, indent=2))
+
+
+def install_artifacts(staging: Path, names: list[str]) -> None:
+    # The lock is released by the OS even when a packaging process exits early.
+    with (OUTPUT.parent / '.desktop-package.lock').open('a+b') as lock:
+        lock.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SystemExit('Another process is publishing desktop artifacts.') from exc
+        replace_artifacts(staging, names)
+
+
+def replace_artifacts(staging: Path, names: list[str]) -> None:
+    # Preserve unrelated releases. Replace the discovery manifest after its assets.
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    backup = staging / 'previous'
+    backup.mkdir()
+    installed = []
+    try:
+        for name in names:
+            destination = OUTPUT / name
+            if destination.exists():
+                shutil.copy2(destination, backup / name)
+            (staging / name).replace(destination)
+            installed.append(name)
+    except OSError:
+        for name in reversed(installed):
+            if (backup / name).exists():
+                (backup / name).replace(OUTPUT / name)
+            else:
+                (OUTPUT / name).unlink()
+        raise
 
 
 def main() -> None:

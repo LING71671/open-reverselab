@@ -35,8 +35,7 @@ From `desktop/`:
 
 ```sh
 pnpm build
-node --test src/services/goals/goalManager.test.mjs src/engine/tests/pipeline.test.mjs src/engine/tests/dagScheduler.test.mjs tests/*.test.mjs
-node --experimental-strip-types --test tests/*.test.ts
+pnpm test
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 ```
@@ -68,7 +67,9 @@ Engine tests use synthetic targets and mocked model responses. Live provider beh
 
 Saved model settings take precedence. A manually configured provider keeps its own credential; it does not inherit another provider's environment key. Model selection uses a saved model or an explicit environment model ID. Configure the endpoint, key, and model before starting model-assisted work.
 
-Vite embeds `VITE_*` values in the frontend build. Runtime credentials belong in local Settings and must stay out of tracked files and distribution builds. Supplying a Sentry DSN does not enable collection; the diagnostic switch defaults to off.
+Local development can read the model variables above. Distribution builds accept only the public `VITE_SENTRY_DSN` setting from the environment. Enter model credentials in Settings on each install. Diagnostics default to off.
+
+Open browser development on a loopback address such as `http://localhost:1420`. The development API checks the local peer and browser origin and requires JSON for POST requests.
 
 See [workspace storage](WORKSPACES.md), [Agent execution](AGENT_SYSTEM.md), [error codes](ERROR_CODES.md), [proxy routing](NETWORK.md), and [diagnostics](DIAGNOSTICS.md) for their contracts.
 

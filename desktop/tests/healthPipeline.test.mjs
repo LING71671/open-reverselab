@@ -28,7 +28,12 @@ async function compile(file) {
   return output;
 }
 const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
+const savedPreferences = new Map();
+Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+  getItem: key => savedPreferences.get(key) ?? null,
+  setItem: (key, value) => savedPreferences.set(key, value),
+  removeItem: key => savedPreferences.delete(key),
+} });
 after(async () => {
   if (storageDescriptor) Object.defineProperty(globalThis, "localStorage", storageDescriptor); else delete globalThis.localStorage;
   await rm(temporary, { recursive: true, force: true });
@@ -51,6 +56,145 @@ const snapshot = (id, events) => {
 const catalog = [{ id: "fixture", path: "fixture.md", title: "Inspect fixture", board: "general", category: "inspection", track: "blue", signals: ["fixture"], related_paths: [], mcp_tools: [] }];
 const provider = { model: "fixture-model", provider: { id: "fixture", name: "Fixture", baseUrl: "https://model.example.test/v1", apiKey: "" } };
 const plan = '```goal-plan\n' + JSON.stringify({ title: "Inspect fixture", checks: [{ id: "C1", criterion: "Observe fixture", expected: "observed fixture" }] }) + '\n```\n```python\nread_fixture()\n```';
+
+test("settings accepts only a bounded non-streaming assistant completion", async t => {
+  await llmService.addProvider(provider.provider);
+  llmService.setModel(provider.model);
+  let response;
+  t.mock.method(globalThis, "fetch", async request => {
+    assert.equal((await request.json()).stream, false);
+    return response;
+  });
+  const sensitive = "PRIVATE_RESPONSE_FIXTURE";
+  for (const [body, type] of [
+    [`<html>${sensitive}</html>`, "text/html"], ["", "application/json"],
+    ['{"choices":[]}', "application/json"],
+    [JSON.stringify({ choices: [{ message: { content: "   " } }] }), "application/json"],
+    [JSON.stringify({ choices: [{ message: { role: "user", content: sensitive } }] }), "application/json"],
+    [JSON.stringify({ error: { message: sensitive } }), "application/json"],
+    [`data: {"error":{"message":"${sensitive}"}}\n\n`, "text/event-stream"],
+    [`data: ${sensitive}\n\n`, "text/plain"],
+  ]) {
+    response = new Response(body, { headers: { "Content-Type": type } });
+    const result = await llmService.checkHealth();
+    assert.equal(result.ok, false);
+    assert.ok(result.error);
+    assert.ok(!result.error.includes(sensitive));
+  }
+  for (const message of [{ role: "assistant", content: "pong" }, { content: null, reasoning_content: "思考" }]) {
+    response = Response.json({ choices: [{ message }] });
+    assert.equal((await llmService.checkHealth()).ok, true);
+  }
+
+  let cancelled = 0;
+  const openBody = bytes => new ReadableStream({
+    start(controller) { if (bytes) controller.enqueue(new Uint8Array(bytes)); },
+    cancel() { cancelled++; },
+  });
+  for (const [bytes, headers] of [[65537, {}], [0, { "Content-Length": "1000000" }], [0, { "Content-Type": "text/event-stream" }]]) {
+    response = new Response(openBody(bytes), { headers });
+    assert.equal((await llmService.checkHealth()).ok, false);
+  }
+  assert.equal(cancelled, 3);
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", ms => { assert.equal(ms, 10000); return deadline.signal; });
+  response = new Response(openBody(0));
+  const result = llmService.checkHealth();
+  setImmediate(() => deadline.abort());
+  assert.match((await result).error, /超时/);
+  assert.equal(cancelled, 4);
+});
+
+test("provider errors cannot copy private response text to settings, completion failures or Goal history", async t => {
+  const secret = "PRIVATE_PROVIDER_RESPONSE_FIXTURE";
+  await llmService.addProvider(provider.provider);
+  llmService.setModel(provider.model);
+  t.mock.method(nativeBridge, "mcp", async () => ({ ok: true, connections: [] }));
+  const error = { status: 401, message: secret, code: secret };
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response(secret, { status: 401 }));
+  assert.equal((await llmService.checkHealth()).error, "LLM HTTP 401");
+  await assert.rejects(llmService.complete([{ role: "user", content: "fixture" }]), { message: "LLM HTTP 401" });
+  fetch.mock.mockImplementation(async () => new Response(JSON.stringify({ error })));
+  await assert.rejects(llmService.complete([]), { message: "LLM HTTP 401" });
+  fetch.mock.mockImplementation(async () => new Response(secret));
+  await assert.rejects(llmService.complete([]), { message: "模型返回的 JSON 格式无效" });
+
+  fetch.mock.mockImplementation(async () => new Response(`data: ${JSON.stringify({ error })}\n\n`));
+  const recorded = [];
+  const result = await new HarnessPipeline([new LlmStreamStage()]).run("fixture.txt", "inspect", [], {
+    onHealthEvent: value => recorded.push(value), onDiagnosticUpdate: value => recorded.push(value),
+    onStepNode: value => recorded.push(value), onToken: value => recorded.push(value),
+  }, undefined, "private-model-error", "blue", {}, { knowledgeSnapshot: true, modelSnapshot: provider });
+  assert.equal(result.runProgress.status, "blocked");
+  assert.ok(recorded.some(event => event?.code === "MODEL_AUTH"));
+  assert.ok(JSON.stringify(recorded).includes("LLM HTTP 401"));
+  assert.ok(!JSON.stringify([recorded, result.state.fullContent, result.diagnostics]).includes(secret));
+});
+
+test("settings uses the cold-start deadline only for loopback endpoint hosts", async t => {
+  await llmService.addProvider(provider.provider);
+  llmService.setModel(provider.model);
+  let timeout;
+  const deadlines = t.mock.method(AbortSignal, "timeout", ms => { timeout = ms; return new AbortController().signal; });
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ choices: [{ message: { content: "pong" } }] }));
+  for (const [endpoint, expected] of [
+    ["http://localhost:8080/v1", 60000], ["https://LOCALHOST.:8080/v1", 60000],
+    ["http://127.12.34.56:8000/v1", 60000], ["http://[::1]:12345/v1", 60000],
+    ["http://localhost.example.test/v1", 10000], ["https://127.0.0.1.example.test/v1", 10000],
+    ["http://192.168.1.1/v1", 10000], ["https://example.test/localhost", 10000],
+  ]) {
+    await llmService.setBaseUrl(endpoint);
+    assert.equal((await llmService.checkHealth()).ok, true);
+    assert.equal(timeout, expected, endpoint);
+  }
+  for (const [endpoint, wait] of [["http://127.0.0.1:8000/v1", "60 秒"], ["https://model.example.test/v1", "10 秒"]]) {
+    await llmService.setBaseUrl(endpoint);
+    const timer = new AbortController();
+    deadlines.mock.mockImplementation(() => timer.signal);
+    fetch.mock.mockImplementation(async request => {
+      timer.abort(new DOMException("signal timed out", "TimeoutError"));
+      request.signal.throwIfAborted();
+    });
+    const result = await llmService.checkHealth();
+    assert.equal(result.ok, false);
+    assert.ok(result.error.includes(wait) && result.error.includes("重试"));
+    assert.ok(!result.error.includes("signal timed out"));
+  }
+});
+
+test("cancelling a settings probe interrupts headers or body and retains the saved provider", async t => {
+  const savedProvider = { ...provider.provider, model: provider.model };
+  await llmService.addProvider(savedProvider);
+  const fetch = t.mock.method(globalThis, "fetch");
+  for (const phase of ["headers", "body"]) {
+    const stop = new AbortController();
+    const started = Promise.withResolvers();
+    let requestSignal, stoppedReading = false;
+    fetch.mock.mockImplementation(async request => {
+      requestSignal = request.signal;
+      if (phase === "headers") {
+        started.resolve();
+        return new Promise((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true }));
+      }
+      return new Response(new ReadableStream({
+        pull() { started.resolve(); }, cancel() { stoppedReading = true; },
+      }));
+    });
+    const pending = llmService.checkHealth(stop.signal);
+    await started.promise;
+    stop.abort();
+    const result = await pending;
+    assert.equal(result.ok, false); assert.match(result.error, /已取消/);
+    assert.equal(requestSignal.aborted, true);
+    if (phase === "body") assert.equal(stoppedReading, true);
+  }
+  assert.equal((await llmService.checkHealth(AbortSignal.abort())).ok, false);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(llmService.getActiveProvider(), savedProvider);
+  assert.equal(llmService.getModel(), provider.model);
+  fetch.mock.mockImplementation(async () => Response.json({ choices: [{ message: { content: "pong" } }] }));
+  assert.equal((await llmService.checkHealth()).ok, true);
+});
 
 test("the actual knowledge, model, execution and persistence stages report all six health layers", async t => {
   const events = [];

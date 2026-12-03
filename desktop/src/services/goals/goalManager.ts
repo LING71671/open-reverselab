@@ -26,6 +26,37 @@ const emptyRecord = (): GoalRecord => ({ messages: [], steps: [], logs: [], diag
 const trackValid = (value: unknown): value is SecurityTrack => value === "red" || value === "blue" || value === "both";
 const uniqueId = () => `goal-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
+/** Keep partial evidence while closing the live indicators left by an interrupted runner. */
+function stopRecord(record: GoalRecord, reason: string): GoalRecord {
+  const stopDiagnostics = (diagnostics: Record<string, StageDiagnostic>) =>
+    Object.fromEntries(Object.entries(diagnostics).map(([id, diagnostic]) => [
+      id, diagnostic.status === "running" || diagnostic.status === "pending"
+        ? { ...diagnostic, status: "skipped" as const, error: diagnostic.error || reason } : diagnostic,
+    ]));
+  const traces = new Map<string, HealthEvent>();
+  for (const event of record.healthEvents || []) {
+    const key = JSON.stringify([event.layer, event.branchId, event.agentId, event.nodeId]);
+    if ((traces.get(key)?.timestamp ?? -Infinity) <= event.timestamp) traces.set(key, event);
+  }
+  const stopped = [...traces.values()].filter(event => event.status === "running").map(event => ({
+    ...event, eventId: `${event.eventId}:interrupted`, status: "cancelled" as const,
+    timestamp: Math.max(Date.now(), event.timestamp), code: "USER_CANCELLED" as const, reason,
+  }));
+  return {
+    ...emptyRecord(), ...record,
+    messages: (record.messages || []).map(message => ({
+      ...message, isRunning: false,
+      adjustment: message.adjustment?.status === "pending" ? { ...message.adjustment, status: "cancelled" } : message.adjustment,
+      toolCalls: message.toolCalls?.map(tool => tool.status === "running" || tool.status === "pending" ? { ...tool, status: "failed", detail: [tool.detail, reason].filter(Boolean).join("\n") } : tool),
+      diagnostics: message.diagnostics && stopDiagnostics(message.diagnostics),
+    })),
+    steps: (record.steps || []).map(step => step.status === "running" || step.status === "pending" ? { ...step, status: "failed", detail: [step.detail, reason].filter(Boolean).join("\n") } : step),
+    diagnostics: stopDiagnostics(record.diagnostics || {}),
+    progress: record.progress?.status === "running" ? { ...record.progress, status: "cancelled", reason } : record.progress,
+    healthEvents: stopped.length ? [...(record.healthEvents || []), ...stopped].slice(-256) : record.healthEvents,
+  };
+}
+
 /** Owns task scheduling and persistence. It has no React, browser, model or tool dependency. */
 export class GoalManager {
   private snapshot: GoalSnapshot = { sessions: [], records: {} };
@@ -38,45 +69,58 @@ export class GoalManager {
   private started = new Map<string, number>();
   private saveTimer?: ReturnType<typeof setTimeout>;
   private saveRevision = 0;
+  private closing = false;
   /** Omit concurrency to start every submitted Goal without an application limit. */
   constructor(private runner: GoalRunner, private storage?: GoalStorage, private concurrency?: number) {
     if (concurrency !== undefined && (!Number.isInteger(concurrency) || concurrency < 1)) throw new Error("Invalid goal concurrency");
     try {
       const data = JSON.parse(storage?.getItem("reverselab_goals_v2") || "null") as GoalSnapshot | null;
-      if (data && Array.isArray(data.sessions) && data.records) {
+      if (data === null) this.importLegacy();
+      else {
+        if (!Array.isArray(data.sessions) || !data.records || typeof data.records !== "object" || Array.isArray(data.records)) throw new Error("Invalid sessions or records");
+        if (data.sessions.some(session => !session || typeof session.id !== "string" || (session.track !== undefined && !trackValid(session.track)))) throw new Error("Invalid session");
         this.snapshot = {
-          sessions: data.sessions.filter(s => s && typeof s.id === "string" && trackValid(s.track)).map(s => ({ ...s, status: s.status === "running" || s.status === "queued" ? "cancelled" : s.status })),
+          sessions: data.sessions.map(s => ({ ...s, track: s.track ?? "both", status: s.status === "running" || s.status === "queued" ? "cancelled" : s.status })),
           records: data.records,
         };
         for (const session of this.snapshot.sessions) {
           const record = this.snapshot.records[session.id];
-          if (!record) this.snapshot.records[session.id] = emptyRecord();
-          else {
-            record.messages = (record.messages || []).map(m => ({ ...m, isRunning: false, adjustment: m.adjustment?.status === "pending" ? { ...m.adjustment, status: "cancelled" } : m.adjustment }));
-            if (record.progress?.status === "running") record.progress = { ...record.progress, status: "cancelled", reason: "应用关闭，运行已中断" };
-            record.steps = (record.steps || []).map(step => step.status === "running" || step.status === "pending" ? { ...step, status: "failed", detail: "应用关闭，运行已中断" } : step);
-            const traces = new Map<string, HealthEvent>();
-            for (const event of record.healthEvents || []) traces.set(JSON.stringify([event.layer, event.branchId, event.agentId, event.nodeId]), event);
-            const stopped = [...traces.values()].filter(event => event.status === "running").map(event => ({ ...event, eventId: `${event.eventId}:interrupted`, status: "cancelled" as const, timestamp: Date.now(), code: "USER_CANCELLED" as const, reason: "应用关闭，运行已中断" }));
-            if (stopped.length) record.healthEvents = [...(record.healthEvents || []), ...stopped].slice(-256);
-          }
+          this.snapshot.records[session.id] = record ? stopRecord(record, "应用关闭，运行已中断") : emptyRecord();
         }
-      } else this.importLegacy();
-    } catch { /* A damaged saved record must not prevent starting a new goal. */ }
+      }
+    } catch { throw new Error("工作区 Goal 历史格式无效，请检查或从备份恢复"); }
   }
   private importLegacy() {
     const list = JSON.parse(this.storage?.getItem("reverselab_sessions") || "[]");
     if (!Array.isArray(list)) return;
     for (const old of list) {
       if (!old || typeof old.id !== "string" || old.id === "sess-revo-pro-verified") continue;
-      this.snapshot.sessions.push({ ...old, track: trackValid(old.track) ? old.track : "both", status: old.status === "running" ? "cancelled" : old.status });
+      this.snapshot.sessions.push({ ...old, track: trackValid(old.track) ? old.track : "both", status: old.status === "running" || old.status === "queued" ? "cancelled" : old.status });
       try {
         const record = JSON.parse(this.storage?.getItem(`reverselab_session_data_${old.id}`) || "{}");
-        this.snapshot.records[old.id] = { ...emptyRecord(), messages: (record.messages || []).map((m: HarnessChatMessage) => ({ ...m, isRunning: false })), steps: record.steps || [], logs: record.logs || [], diagnostics: record.activeDiagnostics || {}, samples: record.discoveredSamples || [], deliverables: record.deliverables || null };
+        this.snapshot.records[old.id] = stopRecord({ ...emptyRecord(), messages: record.messages || [], steps: record.steps || [], logs: record.logs || [], diagnostics: record.activeDiagnostics || {}, samples: record.discoveredSamples || [], deliverables: record.deliverables || null }, "应用关闭，运行已中断");
       } catch { this.snapshot.records[old.id] = emptyRecord(); }
     }
   }
   getSnapshot = () => this.snapshot;
+  getWorkloadCount = () => this.queue.length + this.controllers.size;
+  setClosing(closing: boolean) {
+    this.closing = closing;
+    if (!closing) return;
+    for (const request of [...this.queue]) this.cancel(request.id);
+    for (const id of this.controllers.keys()) {
+      this.cancel(id);
+      this.markCancelled(id, "应用关闭，任务已停止");
+      this.status(id, "cancelled");
+    }
+  }
+  private markCancelled(id: string, reason: string) {
+    this.update(id, r => {
+      const stopped = stopRecord(r, reason);
+      if (stopped.progress) stopped.progress = { ...stopped.progress, status: "cancelled", reason };
+      return stopped;
+    });
+  }
   setPersistenceError = (persistenceError?: string) => {
     if (persistenceError === this.snapshot.persistenceError) return;
     this.snapshot = { ...this.snapshot, persistenceError };
@@ -87,6 +131,7 @@ export class GoalManager {
   subscribeHealth = (listener: (event: HealthEvent) => void) => { this.healthListeners.add(listener); return () => { this.healthListeners.delete(listener); }; };
   flush = () => {
     if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
     if (!this.storage) return;
     const revision = ++this.saveRevision;
     const saved = (error?: unknown) => {
@@ -101,8 +146,7 @@ export class GoalManager {
   private emit() {
     this.snapshot = { ...this.snapshot };
     this.listeners.forEach(listener => listener());
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(this.flush, 180);
+    if (!this.saveTimer && this.storage) this.saveTimer = setTimeout(this.flush, 180);
   }
   private update(id: string, change: (record: GoalRecord) => GoalRecord) {
     if (!this.snapshot.records[id]) return;
@@ -117,6 +161,7 @@ export class GoalManager {
     this.update(id, record => ({ ...record, logs: [...record.logs, { id: uniqueId(), timestamp: Date.now(), level, agentId: id, message, payload }].slice(-1000) }));
   }
   create(track: SecurityTrack): string {
+    if (this.closing) throw new Error("正在关闭工作区");
     const id = uniqueId();
     this.snapshot.sessions = [{ id, track, target: "", title: "新 Goal", time: new Date().toISOString(), status: "idle" }, ...this.snapshot.sessions];
     this.snapshot.records = { ...this.snapshot.records, [id]: emptyRecord() };
@@ -124,6 +169,7 @@ export class GoalManager {
     return id;
   }
   submit(target: string, objective: string, track: SecurityTrack, budget?: RunBudget, draftId?: string): string {
+    if (this.closing) throw new Error("正在关闭工作区");
     if (!target.trim() || !objective.trim()) throw new Error("请填写 target 和 Goal");
     const draft = this.snapshot.sessions.find(s => s.id === draftId && s.status === "idle" && s.track === track);
     const id = draft?.id || this.create(track);
@@ -137,6 +183,7 @@ export class GoalManager {
     return id;
   }
   steer(id: string, instruction: string) {
+    if (this.closing) throw new Error("正在关闭工作区");
     const text = instruction.trim();
     if (!text) return;
     const session = this.snapshot.sessions.find(item => item.id === id);
@@ -162,9 +209,10 @@ export class GoalManager {
     const id = request.id;
     const revision = request.revision || 0;
     const assistantId = `${id}-agent${revision ? `:${revision}` : ""}`;
-    if (!this.started.has(id)) this.started.set(id, Date.now());
+    if (!this.started.has(id)) this.started.set(id, performance.now());
     const consumed = revision ? this.snapshot.records[id].progress?.tokensUsed || 0 : 0;
-    const elapsed = () => Date.now() - this.started.get(id)!;
+    const priorEstimate = revision > 0 && this.snapshot.records[id].progress?.usageEstimated === true;
+    const elapsed = () => Math.round(performance.now() - this.started.get(id)!);
     const remainingBudget: RunBudget = {
       maxDurationMs: request.budget?.maxDurationMs === undefined ? undefined : request.budget.maxDurationMs - elapsed(),
       maxTokens: request.budget?.maxTokens === undefined ? undefined : request.budget.maxTokens - consumed,
@@ -211,8 +259,16 @@ export class GoalManager {
         assistant(m => ({ ...m, discoveredSamples: samples, containerDirectory, resolvedBinary }));
       },
       onRunProgress: progress => {
-        if (!active()) return;
-        this.update(id, r => ({ ...r, progress: { ...progress, ...request.budget, tokensUsed: consumed + progress.tokensUsed, elapsedMs: elapsed(), status: this.adjustments.has(id) ? "running" : progress.status } }));
+        if (!active()) {
+          // Accept only the final counters of this stopped run. Its last callback
+          // cannot replace the user's stop reason, evidence or outcome.
+          if (!finished && controller.signal.aborted && progress.status === "cancelled") {
+            this.update(id, r => r.progress ? { ...r, progress: { ...r.progress,
+              tokensUsed: consumed + progress.tokensUsed, usageEstimated: priorEstimate || progress.usageEstimated } } : r);
+          }
+          return;
+        }
+        this.update(id, r => ({ ...r, progress: { ...progress, ...request.budget, tokensUsed: consumed + progress.tokensUsed, usageEstimated: priorEstimate || progress.usageEstimated, elapsedMs: elapsed(), status: this.adjustments.has(id) ? "running" : progress.status } }));
         if (progress.status !== "running" && !this.adjustments.has(id)) {
           outcome = progress.status;
           this.log(id, progress.status === "completed" ? "evidence" : "warn", progress.reason || progress.status, progress.checkpoint);
@@ -236,12 +292,14 @@ export class GoalManager {
     } catch (error) {
       outcome = controller.signal.aborted ? "cancelled" : "failed";
       const reason = error instanceof Error ? error.message : String(error);
-      this.log(id, "error", reason);
-      assistant(m => ({ ...m, content: `${m.content}\n\n${reason}` }));
+      if (!controller.signal.aborted) {
+        this.log(id, "error", reason);
+        assistant(m => ({ ...m, content: `${m.content}\n\n${reason}` }));
+      }
     } finally {
       finished = true;
       if (controller.signal.aborted) outcome = "cancelled";
-      if (outcome === "cancelled") this.update(id, r => ({ ...r, progress: r.progress ? { ...r.progress, status: "cancelled", reason: "用户已停止任务" } : undefined }));
+      if (outcome === "cancelled" && !this.closing) this.markCancelled(id, "用户已停止任务");
       assistant(m => ({ ...m, isRunning: false }));
       this.controllers.delete(id);
       const next = this.adjustments.get(id);
@@ -272,7 +330,15 @@ export class GoalManager {
       this.log(id, "warn", "已取消排队");
       this.requests.delete(id); this.started.delete(id);
     }
-    this.controllers.get(id)?.abort();
+    const controller = this.controllers.get(id);
+    if (controller && !controller.signal.aborted) {
+      const started = this.started.get(id);
+      const elapsedMs = started === undefined ? 0 : Math.round(performance.now() - started);
+      controller.abort();
+      this.update(id, r => ({ ...r, progress: {
+        status: "running", attempts: 0, tokensUsed: 0, ...this.requests.get(id)?.budget, ...r.progress, elapsedMs,
+      } }));
+    }
   }
   archive(id: string) {
     this.snapshot.sessions = this.snapshot.sessions.map(s => s.id === id ? { ...s, isArchived: !s.isArchived } : s);

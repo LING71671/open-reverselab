@@ -751,13 +751,17 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "2.0.0-beta3"
+version = "2.0.0-beta4"
 dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "minisign-verify",
  "reqwest",
  "rustls",
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "sysinfo",
  "tauri",
  "tauri-build",
@@ -765,7 +769,10 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

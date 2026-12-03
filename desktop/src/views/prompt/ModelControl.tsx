@@ -11,6 +11,8 @@ export function ModelControl({ active, isRunning, onSettings }: { active: boolea
   const [models, setModels] = useState(() => llmService.getCachedModels());
   const [pending, setPending] = useState(false);
   const [empty, setEmpty] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
+  const [saveError, setSaveError] = useState(false);
   const requestId = useRef(0);
   useEffect(() => {
     setProviderId(llmService.getActiveProviderId());
@@ -30,13 +32,21 @@ export function ModelControl({ active, isRunning, onSettings }: { active: boolea
   const options = [...new Set([model, ...models].filter(Boolean))].map(id => ({ value: id, label: id }));
   const status = pending ? "正在读取模型" : empty ? "未获取到模型列表" : "读取模型列表";
   return <div className="composer-model">
-    <Select className="model-provider" label="切换提供商" value={providerId} disabled={isRunning}
-      onChange={id => { llmService.setActiveProviderId(id); setProviderId(id); }}
+    <Select className="model-provider" label="切换提供商" value={providerId} disabled={isRunning || savingModel}
+      onChange={id => {
+        try { llmService.setActiveProviderId(id); setProviderId(id); setSaveError(false); }
+        catch { setSaveError(true); }
+      }}
       options={providers.map(p => ({ value: p.id, label: p.name }))} />
     <span className="model-divider" aria-hidden="true">/</span>
-    <Select className="model-control" label="切换模型" value={model} placeholder="选择模型" disabled={isRunning}
+    <Select className="model-control" label="切换模型" value={model} placeholder="选择模型" disabled={isRunning || savingModel}
       onOpenChange={open => { void load(open); }}
-      onChange={value => { llmService.setModel(value); setModel(value); }}
+      onChange={value => {
+        setSavingModel(true);
+        setSaveError(false);
+        void llmService.setModel(value).then(() => setModel(value), () => setSaveError(true)).finally(() => setSavingModel(false));
+      }}
       options={models.length ? options : [...options, { value: "__model_list_status__", label: status, disabled: true }]} />
+    {saveError && <span role="alert">模型设置未保存</span>}
   </div>;
 }

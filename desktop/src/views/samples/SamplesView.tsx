@@ -23,9 +23,11 @@ export function SamplesView({ onSelect }: { onSelect: (target: string) => void }
     finally { setBusy(false); }
   };
   const choose = async (directory: boolean) => {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const path = await open({ directory, multiple: false, title: directory ? "导入样本目录" : "导入样本文件" });
-    if (typeof path === "string") await importSample(path);
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const path = await open({ directory, multiple: false, title: directory ? "导入样本目录" : "导入样本文件" });
+      if (typeof path === "string") await importSample(path);
+    } catch { setError("无法打开选择器，请直接填写样本路径"); }
   };
   return <section className="samples-workspace"><form className="sample-import" onSubmit={e => { e.preventDefault(); void importSample(); }}><label><span className="sr-only">样本路径</span><input value={source} onChange={e => setSource(e.target.value)} placeholder="样本文件或目录路径" aria-label="样本路径" /></label><button className="primary-button" disabled={busy || !source.trim()}><Upload size={14} />导入</button>{isTauri() && <><button type="button" className="secondary-button" disabled={busy} onClick={() => void choose(false)}>选择文件</button><button type="button" className="icon-button" title="导入目录" aria-label="导入目录" disabled={busy} onClick={() => void choose(true)}><FolderOpen size={17} /></button></>}</form>
     {busy && <p className="sample-loading" role="status"><Loader2 size={15} className="loading-spinner" />正在处理样本</p>}{error && <p className="inline-error" role="alert">{error}</p>}

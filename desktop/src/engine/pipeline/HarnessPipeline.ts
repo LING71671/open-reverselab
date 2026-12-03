@@ -20,6 +20,20 @@ import type { HealthLayer, HealthStatus, ClassifiedFailure } from "../../core/co
 import { nativeBridge, type KbTechnique } from "../../services/native/nativeBridge";
 import type { KnowledgePin } from "../../core/contracts/pipeline";
 
+async function readInitialKnowledge<T>(request: Record<string, unknown>, signal: AbortSignal, deadline: number) {
+  signal.throwIfAborted();
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw new DOMException("Time budget exhausted", "TimeoutError");
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => { stop = () => reject(signal.reason); });
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await Promise.race([stopped, nativeBridge.extensions<T>(request, {
+      signal, timeoutMs: Number.isFinite(remaining) ? remaining : undefined,
+    })]);
+  } finally { signal.removeEventListener("abort", stop); }
+}
+
 export class HarnessPipeline {
   private stages: PipelineStage[] = [];
 
@@ -93,36 +107,13 @@ export class HarnessPipeline {
         (budget.maxTokens !== undefined && (!Number.isSafeInteger(budget.maxTokens) || budget.maxTokens <= 0))) {
       throw new Error("Optional run limits must be positive; tokens must be an integer");
     }
+    const startedAt = Date.now();
+    const startedMonotonic = performance.now();
     const modelSnapshot = initialState.modelSnapshot || {
       model: llmService.getModel(),
       provider: { id: llmService.getActiveProviderId(), name: llmService.getActiveProvider()?.name || "Custom", baseUrl: llmService.getBaseUrl(), apiKey: llmService.getApiKey() },
     };
-    // Resolve once before splitting both tracks. Superseding/disabling a pack
-    // cannot change the catalog or network used by an in-flight Goal.
-    if (!initialState.knowledgeSnapshot && this.stages.some(stage => stage.id === "kb-routing" && stage.enabled)) {
-      try {
-        const pins = initialState.knowledgePins ?? (await nativeBridge.extensions<{ pins: KnowledgePin[] }>({ operation: "pin" }, { signal })).pins;
-        const [catalog, graph] = await Promise.all([
-          nativeBridge.extensions<{ documents: KbTechnique[] }>({ operation: "catalog", track: "both", pinned: pins }, { signal }),
-          nativeBridge.extensions<Record<string, unknown>>({ operation: "graph", track: "both", pinned: pins }, { signal }),
-        ]);
-        initialState = { ...initialState, knowledgePins: pins, knowledgeSnapshot: true,
-          kbCatalog: catalog.documents, knowledgeGraph: graph };
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        // Optional extensions must not prevent an ordinary task. A requested
-        // retained edition failing to resolve is an error, never a live fallback.
-        if (initialState.knowledgePins?.length) throw error;
-        initialState = { ...initialState, knowledgeSnapshot: true, knowledgeError: String(error) };
-      }
-    }
     initialState = { ...initialState, unknownMcpInvocations: initialState.unknownMcpInvocations || [], mcpInFlight: initialState.mcpInFlight || new Map() };
-    if (track === "both") {
-      return runBothTracks(target, prompt, budget, callbacks, signal,
-        (branch, branchBudget, branchCallbacks, state, branchSignal) => this.run(target, prompt, history, branchCallbacks, branchSignal, `${sessionId}:${branch}${state.cooperationRound ? `:exchange-${state.cooperationRound}` : ""}`, branch, branchBudget, { ...initialState, ...state, reportNamespace: state.reportNamespace || initialState.reportNamespace, modelSnapshot }), sessionId);
-    }
-    const startedAt = Date.now();
-    const startedMonotonic = performance.now();
     const controller = new AbortController();
     const forwardAbort = () => controller.abort(signal?.reason);
     if (signal?.aborted) forwardAbort();
@@ -205,6 +196,20 @@ export class HarnessPipeline {
       if (ctx.budget.tokensUsed >= ctx.budget.maxTokens) return "Token 额度已耗尽";
       return undefined;
     };
+    // Capture usage while a stage is still streaming. A window close may persist
+    // the current record before the stage's asynchronous cancellation settles.
+    const reportUsage = (cancelled: boolean) => {
+      const last = ctx.runProgress;
+      if (!last || last.status !== "running") return;
+      if (!cancelled && last.tokensUsed === ctx.budget.tokensUsed && last.usageEstimated === ctx.budget.usageEstimated) return;
+      const snapshot: RunProgress = { ...last, status: cancelled ? "cancelled" : "running",
+        elapsedMs: Math.round(performance.now() - startedMonotonic),
+        tokensUsed: ctx.budget.tokensUsed, usageEstimated: ctx.budget.usageEstimated };
+      if (!cancelled) ctx.runProgress = snapshot;
+      callbacks.onRunProgress?.(snapshot);
+    };
+    const reportStop = () => reportUsage(true);
+    let usageTimer: ReturnType<typeof setInterval> | undefined;
     const kbStageIndex = this.stages.findIndex((stage) => stage.id === "kb-routing" && stage.enabled);
     const yieldForAdjustment = () => {
       if (!callbacks.shouldYield?.()) return false;
@@ -212,9 +217,42 @@ export class HarnessPipeline {
       progress("running", "正在应用补充要求");
       return true;
     };
+    try {
+    if (!ctx.state.knowledgeSnapshot && kbStageIndex >= 0 && !stopReason()) {
+      const preparation = new AbortController();
+      const forwardStop = () => preparation.abort(controller.signal.reason);
+      controller.signal.addEventListener("abort", forwardStop, { once: true });
+      try {
+        const read = <T>(request: Record<string, unknown>) => readInitialKnowledge<T>(request, preparation.signal, ctx.budget.monotonicDeadline);
+        const pins = ctx.state.knowledgePins ?? (await read<{ pins: KnowledgePin[] }>({ operation: "pin" })).pins;
+        const [catalog, graph] = await Promise.all([
+          read<{ documents: KbTechnique[] }>({ operation: "catalog", track: "both", pinned: pins }),
+          read<Record<string, unknown>>({ operation: "graph", track: "both", pinned: pins }),
+        ]);
+        Object.assign(ctx.state, { knowledgePins: pins, knowledgeSnapshot: true, kbCatalog: catalog.documents, knowledgeGraph: graph });
+      } catch (error) {
+        if (!stopReason()) {
+          if (ctx.state.knowledgePins?.length) throw error;
+          Object.assign(ctx.state, { knowledgeSnapshot: true, knowledgeError: String(error) });
+        }
+      } finally {
+        controller.signal.removeEventListener("abort", forwardStop);
+        preparation.abort();
+      }
+    }
+    const preparationStop = stopReason();
+    if (preparationStop) {
+      progress(signal?.aborted ? "cancelled" : "exhausted", preparationStop);
+      return ctx;
+    }
+    if (track === "both") {
+      return await runBothTracks(target, prompt, budget, callbacks, signal,
+        (branch, branchBudget, branchCallbacks, state, branchSignal) => this.run(target, prompt, history, branchCallbacks, branchSignal, `${sessionId}:${branch}${state.cooperationRound ? `:exchange-${state.cooperationRound}` : ""}`, branch, branchBudget, { ...ctx.state, ...state, reportNamespace: state.reportNamespace || initialState.reportNamespace, modelSnapshot }), sessionId, startedMonotonic);
+    }
+    signal?.addEventListener("abort", reportStop, { once: true });
+    usageTimer = callbacks.onRunProgress ? setInterval(() => reportUsage(false), 1000) : undefined;
     progress("running");
     health("goal", "running", "goal");
-    try {
     for (let stageIndex = 0; stageIndex < this.stages.length; stageIndex++) {
       if (yieldForAdjustment()) break;
       const stage = this.stages[stageIndex];
@@ -342,6 +380,8 @@ export class HarnessPipeline {
       callbacks.onToken?.(ctx.state.fullContent);
     }
     } finally {
+      clearInterval(usageTimer);
+      signal?.removeEventListener("abort", reportStop);
       clearTimeout(timer);
       signal?.removeEventListener("abort", forwardAbort);
     }

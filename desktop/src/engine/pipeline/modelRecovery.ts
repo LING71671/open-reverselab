@@ -9,7 +9,7 @@ export class ModelRetryYielded extends Error {
 export function canRetryModelRequest(error: unknown): boolean {
   const fault = error as { status?: number; name?: string; message?: string };
   const failure = classifyFailure(error, "model");
-  if (["MODEL_AUTH", "MODEL_QUOTA", "INPUT_INVALID", "PROXY_AUTH", "PROXY_CONFIG", "USER_CANCELLED"].includes(failure.code)) return false;
+  if (["MODEL_AUTH", "MODEL_QUOTA", "INPUT_INVALID", "PROXY_AUTH", "PROXY_CONFIG", "NETWORK_REDIRECT", "USER_CANCELLED"].includes(failure.code)) return false;
   if (typeof fault?.status === "number") return fault.status === 408 || fault.status === 429 || fault.status >= 500 && fault.status <= 599;
   return ["NETWORK_FAILED", "NETWORK_TIMEOUT", "PROXY_CONNECT", "PROXY_UNAVAILABLE", "MODEL_TIMEOUT", "MODEL_RATE_LIMIT", "MODEL_UNAVAILABLE"].includes(failure.code)
     || /networkerror|network request failed|load failed|connection.*(?:closed|reset)|terminated|econnreset|enotfound|eai_again/i.test(fault?.message || "");

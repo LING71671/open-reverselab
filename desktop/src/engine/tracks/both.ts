@@ -17,8 +17,8 @@ export async function runBothTracks(
   signal: AbortSignal | undefined,
   runBranch: BranchRunner,
   goalId: string,
+  started = performance.now(),
 ): Promise<PipelineContext> {
-  const started = performance.now();
   const verificationReserve = budget.maxTokens === undefined || isHashObjective(objective) ? 0 : Math.min(8192, Math.floor(budget.maxTokens / 3));
   const branchTokens = budget.maxTokens === undefined ? undefined : budget.maxTokens - verificationReserve;
   const results: Partial<Record<"red" | "blue", PipelineContext>> = {};

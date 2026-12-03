@@ -1,15 +1,20 @@
-import { defineConfig, Plugin } from "vite";
+import { defineConfig, loadEnv, Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-// @ts-expect-error type error without @types/node package
 import process from "node:process";
-import { execFile } from "node:child_process";
-import { writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { isIP } from "node:net";
 import { executionTimeout } from "./src/core/contracts/execution.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 const repoRoot = resolve(import.meta.dirname, "..");
+
+function isLoopback(address: string) {
+  const ip = address.toLowerCase().replace(/^::ffff:/, "");
+  return ip === "::1" || (isIP(ip) === 4 && ip.startsWith("127."));
+}
 
 function executePython(args: string[], timeoutMs: number | undefined, res: import("node:http").ServerResponse, complete: (result: { success: boolean; stdout: string; stderr: string; durationMs: number; executionTimeMs: number; stopped: boolean }) => void, input?: string) {
   const limit = executionTimeout(timeoutMs);
@@ -18,16 +23,24 @@ function executePython(args: string[], timeoutMs: number | undefined, res: impor
   let stopped = false;
   let finished = false;
   let termination: Promise<void> | undefined;
-  const child = execFile("python", args, {
-    cwd: repoRoot, maxBuffer: Infinity, windowsHide: true, detached: process.platform !== "win32",
+  const child = spawn("python", args, {
+    cwd: repoRoot, windowsHide: true, detached: process.platform !== "win32",
     env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-  }, async (err, stdout, stderr) => {
+  });
+  let stdout = "", stderr = "", spawnError = "";
+  child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  child.once("error", error => { spawnError = error.message; });
+  child.once("close", async (code, signal) => {
     finished = true;
     if (timer !== undefined) clearTimeout(timer);
     await termination;
     if (res.destroyed) return;
     const durationMs = Math.round(performance.now() - start);
-    complete({ success: !err && !stopped, stdout: stdout || "", stderr: stopped ? `${stderr || ""}\nExecution cancelled or time budget exhausted` : stderr || err?.message || "", durationMs, executionTimeMs: durationMs, stopped });
+    const success = code === 0 && !stopped && !spawnError;
+    if (stopped) stderr += "\nExecution cancelled or time budget exhausted";
+    if (!success && !stderr) stderr = spawnError || `Python exited with ${signal || code}`;
+    complete({ success, stdout, stderr, durationMs, executionTimeMs: durationMs, stopped });
   });
   child.stdin?.on("error", () => { /* Process completion reports stdin failures. */ });
   child.stdin?.end(input);
@@ -59,6 +72,31 @@ function reverseLabNativePlugin(): Plugin {
   return {
     name: "reverselab-native-backend",
     configureServer(server) {
+      // These handlers run before Vite's own host and CORS middleware.
+      server.middlewares.use("/api", (req, res, next) => {
+        const authority = req.headers.host;
+        const scheme = server.config.server.https ? "https" : "http";
+        const expectedOrigin = `${scheme}://${authority}`;
+        let localHost = false;
+        try {
+          const url = new URL(expectedOrigin);
+          localHost = url.origin === expectedOrigin && (url.hostname === "localhost" || isLoopback(url.hostname.replace(/^\[|\]$/g, "")));
+        } catch { /* Reject malformed authorities. */ }
+        const origin = req.headers.origin;
+        const site = req.headers["sec-fetch-site"];
+        if (!localHost || !isLoopback(req.socket.remoteAddress || "") ||
+            (origin !== undefined && origin !== expectedOrigin) || (site !== undefined && site !== "same-origin" && site !== "none")) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Local same-origin requests only" }));
+          return;
+        }
+        if (req.method === "POST" && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+          res.writeHead(415, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Expected application/json" }));
+          return;
+        }
+        next();
+      });
       for (const service of ["extensions", "mcp"]) {
         server.middlewares.use(`/api/${service}`, (req, res, next) => {
           if (req.method !== "POST") return next();
@@ -85,22 +123,29 @@ function reverseLabNativePlugin(): Plugin {
           });
         });
       }
-      server.middlewares.use("/api/workspace", (req, res, next) => {
-        if (req.method !== "POST") return next();
-        req.setEncoding("utf8");
-        let body = "";
-        req.on("data", chunk => { body += chunk; if (body.length > 32 * 1024 * 1024) req.destroy(); });
-        req.on("end", () => {
-          try { JSON.parse(body); } catch { res.statusCode = 400; res.end(JSON.stringify({ error: "Invalid request" })); return; }
-          const child = execFile("python", [resolve(repoRoot, "scripts/misc/desktop_workspace.py")], { cwd: repoRoot, timeout: 120000, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-            res.setHeader("Content-Type", "application/json; charset=utf-8");
-            if (err) res.statusCode = 400;
-            try { res.end(JSON.stringify(JSON.parse(stdout))); }
-            catch { res.statusCode = 500; res.end(JSON.stringify({ error: stderr || err?.message || "Workspace unavailable" })); }
+      for (const endpoint of ["/api/workspace", "/api/system/save-report"]) {
+        const legacyReport = endpoint === "/api/system/save-report";
+        server.middlewares.use(endpoint, (req, res, next) => {
+          if (req.method !== "POST") return next();
+          req.setEncoding("utf8");
+          let body = "";
+          req.on("data", chunk => { body += chunk; if (!legacyReport && body.length > 32 * 1024 * 1024) req.destroy(); });
+          req.on("end", () => {
+            try {
+              const input = JSON.parse(body);
+              if (legacyReport) body = JSON.stringify({ action: "legacy-report", root: input.workspaceRoot, report: input });
+            } catch { res.statusCode = 400; res.end(JSON.stringify({ error: "Invalid request" })); return; }
+            const child = execFile("python", [resolve(repoRoot, "scripts/misc/desktop_workspace.py")], { cwd: repoRoot, timeout: 120000, maxBuffer: 32 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+              res.setHeader("Content-Type", "application/json; charset=utf-8");
+              if (err) res.statusCode = 400;
+              try { res.end(JSON.stringify(JSON.parse(stdout))); }
+              catch { res.statusCode = 500; res.end(JSON.stringify({ error: stderr || err?.message || "Workspace unavailable" })); }
+            });
+            child.stdin?.on("error", () => { /* The child callback reports startup and input errors. */ });
+            child.stdin?.end(body);
           });
-          child.stdin?.end(body);
         });
-      });
+      }
       const serveKnowledge = (args: string[], res: import("node:http").ServerResponse) => {
         execFile(
           "python",
@@ -234,53 +279,6 @@ print(json.dumps(results))
         }
       });
 
-      // 5. Real Report & Script saving: POST /api/system/save-report
-      server.middlewares.use("/api/system/save-report", (req, res, next) => {
-        if (req.method !== "POST") return next();
-        req.setEncoding("utf8");
-        let body = "";
-        req.on("data", (chunk) => (body += chunk));
-        req.on("end", () => {
-          try {
-            const { target, summary, script, key, flag, executionOutput, goalId, track, attempt } = JSON.parse(body || "{}");
-            const safeComponent = (value: string) => value.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 100) || "session";
-            const scope = `${safeComponent(String(goalId || "session"))}/${safeComponent(String(track || "blue"))}-${Math.max(1, Math.floor(Number(attempt) || 1))}`;
-            const cleanName = safeComponent((target || "target")
-              .split(/[\\/]/)
-              .pop()
-              .replace(/\.[^/.]+$/, ""));
-            const reportsDir = resolve(repoRoot, "reports", scope);
-            const exportsDir = resolve(repoRoot, "exports", scope);
-            mkdirSync(reportsDir, { recursive: true });
-            mkdirSync(exportsDir, { recursive: true });
-
-            const reportRel = `reports/${scope}/${cleanName}_analysis.md`;
-            const scriptRel = `exports/${scope}/${cleanName}_forensics.py`;
-            const reportPath = resolve(repoRoot, reportRel);
-            const scriptPath = resolve(repoRoot, scriptRel);
-
-            let reportMd = `# Analysis Report: ${target}\n\n## 1. Summary\n${summary}\n\n## 2. Key Artifacts\n- Target: ${target}\n- Fingerprint: ${key || "None"}\n- Verdict: ${flag || "Unverified"}\n\n## 3. Script\n\`\`\`python\n${script}\n\`\`\`\n`;
-            if (executionOutput) {
-              reportMd += `\n## 4. Execution Output\n\`\`\`json\n${JSON.stringify(executionOutput, null, 2)}\n\`\`\`\n`;
-            }
-            writeFileSync(reportPath, reportMd, "utf-8");
-            writeFileSync(scriptPath, script || "# Empty script\n", "utf-8");
-
-            res.setHeader("Content-Type", "application/json");
-            res.end(
-              JSON.stringify({
-                status: "saved",
-                report_path: reportRel,
-                script_path: scriptRel,
-              })
-            );
-          } catch (e: any) {
-            res.statusCode = 500;
-            res.end(JSON.stringify({ error: e.message }));
-          }
-        });
-      });
-
       // 6. Autonomous Headless Harness Execution endpoint: POST /api/harness/run
       server.middlewares.use("/api/harness/run", (req, res, next) => {
         if (req.method !== "POST") return next();
@@ -327,8 +325,15 @@ print(json.dumps(results))
 }
 
 // https://vite.dev/config/
-export default defineConfig(() => ({
+export default defineConfig(({ command, mode }) => ({
+  // Production builds may include the public diagnostics DSN. Model settings
+  // (including private credentials from .env.local) belong to the local install.
+  envPrefix: command === "build" ? [] : "VITE_",
+  define: command === "build" ? {
+    "import.meta.env.VITE_SENTRY_DSN": JSON.stringify(loadEnv(mode, import.meta.dirname, "VITE_SENTRY_DSN").VITE_SENTRY_DSN || ""),
+  } : undefined,
   plugins: [react(), tailwindcss(), reverseLabNativePlugin()],
+  preview: { proxy: {} },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
@@ -347,10 +352,10 @@ export default defineConfig(() => ({
         }
       : undefined,
     proxy: {
-      "/api/llm": {
+      "^/api/llm(?:/|$)": {
         target: "https://tokenrhythm.studio",
         changeOrigin: true,
-        secure: false,
+        secure: true,
         rewrite: (path) => path.replace(/^\/api\/llm/, ""),
         configure: (proxy) => {
           proxy.on("proxyReq", (proxyReq) => {

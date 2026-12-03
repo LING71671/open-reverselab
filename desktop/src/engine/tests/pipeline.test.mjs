@@ -33,6 +33,7 @@ globalThis.localStorage = { getItem: (key) => storage.get(key) ?? null, setItem:
 const load = async (relative) => import(pathToFileURL(await compile(path.join(root, relative))).href);
 const { selectKbTechniques } = await load("engine/pipeline/kbSelection.ts");
 const { HarnessPipeline } = await load("engine/pipeline/HarnessPipeline.ts");
+
 const { nativeBridge } = await load("services/native/nativeBridge.ts");
 nativeBridge.mcp = async () => ({ ok: true, connections: [] });
 const { llmService } = await load("services/llm/llmService.ts");
@@ -55,6 +56,14 @@ const item = (track, name, related = []) => ({ id: name, board: "pe-reverse", ti
 const catalog = [item("red", "hook", ["kb/pe-reverse/hook-defense.md"]), item("blue", "hook-defense", ["kb/pe-reverse/hook.md"]), item("both", "shared")];
 const context = (extra = {}) => ({ sessionId: "test", target: "fixture.bin", prompt: "inspect hook", track: "blue", history: [], diagnostics: {}, state: {}, budget: { maxTokens: 20000, maxDurationMs: 10000, startedAt: Date.now(), deadline: Date.now() + 10000, monotonicDeadline: performance.now() + 10000, tokensUsed: 0, attempts: 1, usageEstimated: false }, ...extra });
 const stage = (id, execute) => ({ id, name: id, description: id, category: "custom", enabled: true, execute });
+
+test("a matching hash from a differently named file cannot complete a hash Goal", () => {
+  const sha256 = "a".repeat(64);
+  const ctx = context({ target: "/fixtures/Specimen", prompt: "verify SHA256", triage: { sha256 } });
+  const verify = target => verifyTargetEvidence(ctx, { success: true, stdout: JSON.stringify({ target, sha256 }), stderr: "" });
+  assert.equal(verify("/fixtures/specimen").goalVerified, false);
+  assert.equal(verify(ctx.target).goalVerified, true);
+});
 
 test("streaming protocol stays in details while prose and branch headings remain readable", () => {
   const plan = JSON.stringify({ hypothesis: "核对真实请求记录", checks: [{ id: "C1" }] });
@@ -732,6 +741,76 @@ test("deadline aborts an in-flight operation and reports exhaustion", async () =
   assert.equal(result.runProgress.status, "exhausted");
 });
 
+test("a deadline during knowledge pinning exhausts the goal even if the read ignores cancellation", async t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const operations = [], events = [];
+  let release;
+  t.mock.method(nativeBridge, "extensions", (request, options) => {
+    operations.push({ ...request, ...options });
+    return new Promise(resolve => { release = resolve; });
+  });
+  let stages = 0;
+  const pipeline = new HarnessPipeline([stage("kb-routing", async () => { stages++; })]);
+  const running = pipeline.run("fixture", "read", [], { onHealthEvent: event => events.push(event) }, undefined, "before-pin", "blue", { maxDurationMs: 25 });
+  assert.equal(operations[0].timeoutMs, 25);
+  now += 25;
+  t.mock.timers.tick(25);
+  const result = await running;
+  assert.equal(result.runProgress.status, "exhausted");
+  assert.equal(result.runProgress.elapsedMs, 25);
+  assert.equal(events.at(-1).code, "BUDGET_TIME");
+  assert.equal(operations[0].signal.aborted, true);
+  release({ pins: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(operations.map(entry => entry.operation), ["pin"]);
+  assert.equal(stages, 0);
+});
+
+test("manual cancellation during catalog and graph setup starts no branches and stays cancelled", async t => {
+  const controller = new AbortController();
+  const requests = [];
+  let resolveCatalog;
+  t.mock.method(nativeBridge, "extensions", (request, { signal, timeoutMs }) => {
+    requests.push({ operation: request.operation, signal, timeoutMs });
+    if (request.operation === "catalog") return new Promise(resolve => { resolveCatalog = resolve; });
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  });
+  const pipeline = new HarnessPipeline([stage("kb-routing", async () => assert.fail("Unexpected branch"))]);
+  const events = [], steps = [];
+  const running = pipeline.run("fixture", "read", [], { onHealthEvent: event => events.push(event), onStepNode: step => steps.push(step) },
+    controller.signal, "stop-catalog", "both", {}, { knowledgePins: [] });
+  assert.deepEqual(requests.map(request => request.operation), ["catalog", "graph"]);
+  controller.abort();
+  const result = await running;
+  assert.equal(result.runProgress.status, "cancelled");
+  assert.equal(events.at(-1).code, "USER_CANCELLED");
+  assert.ok(requests.every(request => request.signal.aborted && request.timeoutMs === undefined));
+  resolveCatalog({ documents: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.state.knowledgeSnapshot, undefined);
+  assert.deepEqual(steps, []);
+});
+
+test("both tracks share the original clock after preparation", async t => {
+  let now = 100;
+  t.mock.method(performance, "now", () => now);
+  const timeouts = [];
+  t.mock.method(nativeBridge, "extensions", async (request, options) => {
+    timeouts.push(options.timeoutMs);
+    if (request.operation === "pin") { now += 30; return { pins: [] }; }
+    return request.operation === "catalog" ? { documents: [] } : {};
+  });
+  const deadlines = [];
+  const pipeline = new HarnessPipeline([stage("kb-routing", async ctx => { deadlines.push(ctx.budget.monotonicDeadline); })]);
+  const result = await pipeline.run("fixture", "read", [], {}, undefined, "shared-clock", "both", { maxDurationMs: 100 });
+  assert.deepEqual(timeouts, [100, 70, 70]);
+  assert.deepEqual(deadlines, [200, 200]);
+  assert.equal(result.runProgress.elapsedMs, 30);
+  assert.equal(result.runProgress.maxDurationMs, 100);
+});
+
 test("omitted limits remain unlimited and are not serialized as implicit quotas", async () => {
   const pipeline = new HarnessPipeline([stage("observe", async (ctx) => {
     assert.equal(ctx.budget.monotonicDeadline, Infinity);
@@ -1243,7 +1322,7 @@ test("finite time and token budgets also apply while waiting for recovery", asyn
 test("authentication quota malformed requests and proxy configuration do not loop", () => {
   for (const status of [400, 401, 403, 404, 422]) assert.equal(canRetryModelRequest(Object.assign(new Error("HTTP failure"), { status })), false);
   assert.equal(canRetryModelRequest(Object.assign(new Error("insufficient_quota"), { status: 429 })), false);
-  for (const code of ["PROXY_AUTH", "PROXY_CONFIG", "BUDGET_TIME", "BUDGET_TOKENS"]) assert.equal(canRetryModelRequest(new HealthFault(code, code)), false);
+  for (const code of ["PROXY_AUTH", "PROXY_CONFIG", "NETWORK_REDIRECT", "BUDGET_TIME", "BUDGET_TOKENS"]) assert.equal(canRetryModelRequest(new HealthFault(code, code)), false);
   for (const status of [408, 429, 500, 502, 503, 504]) assert.equal(canRetryModelRequest(Object.assign(new Error("HTTP failure"), { status })), true);
 });
 
@@ -1405,4 +1484,26 @@ test("saved evidence review only sends observed summaries to the explicitly sele
     await assert.rejects(reviewSavedEvidence(record, AbortSignal.abort()));
     assert.deepEqual(requests, []);
   } finally { Object.assign(llmService, original); }
+});
+
+test("a live stage reports changing usage once and snapshots the last counters synchronously on stop", async t => {
+  let tick;
+  const handle = {};
+  let cleared = false;
+  t.mock.method(globalThis, "setInterval", callback => { tick = callback; return handle; });
+  t.mock.method(globalThis, "clearInterval", value => { if (value === handle) cleared = true; });
+  const controller = new AbortController();
+  const reports = [];
+  const pipeline = new HarnessPipeline([stage("text-review", async ctx => {
+    ctx.budget.tokensUsed = 57;
+    ctx.budget.usageEstimated = true;
+    tick(); tick();
+    assert.equal(reports.filter(p => p.status === "running" && p.tokensUsed === 57).length, 1);
+    ctx.budget.tokensUsed = 75;
+    controller.abort();
+    assert.equal(reports.at(-1).status, "cancelled");
+    assert.equal(reports.at(-1).tokensUsed, 75);
+  })]);
+  await pipeline.run("library.txt", "review desk counts", [], { onRunProgress: p => reports.push(p) }, controller.signal, "accounting-fixture", "blue");
+  assert.equal(cleared, true);
 });

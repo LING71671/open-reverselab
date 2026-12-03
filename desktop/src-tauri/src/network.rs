@@ -11,7 +11,8 @@ pub struct Route { pub mode: String, pub url: Option<String>, pub username: Opti
 pub struct Failure { code: &'static str, message: &'static str, retryable: bool }
 fn failure(code: &'static str, message: &'static str, retryable: bool) -> Failure { Failure { code, message, retryable } }
 fn classify(error: reqwest::Error) -> Failure {
-    if error.is_connect() { failure("PROXY_CONNECT", "无法建立网络连接，请检查代理、网络和证书", true) }
+    if error.is_redirect() { failure("NETWORK_REDIRECT", "模型服务重定向被拒绝，请检查配置的端点地址", false) }
+    else if error.is_connect() { failure("PROXY_CONNECT", "无法建立网络连接，请检查代理、网络和证书", true) }
     else if error.is_timeout() { failure("NETWORK_TIMEOUT", "网络请求超时", false) }
     else { failure("NETWORK_FAILED", "网络请求中断", false) }
 }
@@ -35,10 +36,10 @@ pub fn validate_route(route: &Route) -> Result<(), Failure> {
         _ => Err(failure("PROXY_CONFIG", "未知代理策略", false)),
     }
 }
-fn client(route: &Route, timeout: Option<Duration>) -> Result<Client, Failure> {
+fn client(route: &Route, timeout: Option<Duration>, redirects: reqwest::redirect::Policy) -> Result<Client, Failure> {
     validate_route(route)?;
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut builder = Client::builder().redirect(reqwest::redirect::Policy::limited(5));
+    let mut builder = Client::builder().redirect(redirects);
     if let Some(timeout) = timeout { builder = builder.timeout(timeout); }
     match route.mode.as_str() {
         "direct" => builder = builder.no_proxy(),
@@ -72,7 +73,15 @@ pub fn network_cancel(id: String) {
 async fn send(request: Request, on_event: Channel<Event>) -> Result<(), Failure> {
     let url = target(&request.url)?;
     let method = request.method.parse::<reqwest::Method>().map_err(|_| failure("NETWORK_METHOD", "请求方式无效", false))?;
-    let mut builder = client(&request.route, None)?.request(method, url);
+    let origin = url.origin();
+    let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+        // A redirect can replay the entire prompt and its local evidence, even without an API key.
+        if attempt.url().origin() != origin {
+            return attempt.error("Model endpoint redirected outside its configured origin");
+        }
+        reqwest::redirect::Policy::limited(5).redirect(attempt)
+    });
+    let mut builder = client(&request.route, None, redirects)?.request(method, url);
     for (key, value) in request.headers {
         if ["host", "content-length", "proxy-authorization", "connection", "transfer-encoding", "accept-encoding"].contains(&key.to_lowercase().as_str()) { continue; }
         builder = builder.header(key, value);
@@ -115,7 +124,7 @@ pub struct Probe { latency_ms: u128, status: u16 }
 #[tauri::command]
 pub async fn network_probe(url: String, route: Route) -> Result<Probe, Failure> {
     let start = Instant::now();
-    let response = client(&route, Some(Duration::from_secs(10)))?.get(target(&url)?).send().await.map_err(classify)?;
+    let response = client(&route, Some(Duration::from_secs(10)), reqwest::redirect::Policy::limited(5))?.get(target(&url)?).send().await.map_err(classify)?;
     if response.status().as_u16() == 407 { return Err(failure("PROXY_AUTH", "代理认证失败", false)); }
     if !response.status().is_success() { return Err(failure("PROXY_TEST_HTTP", "测试地址未返回成功状态，请更换测试地址后重试", false)); }
     Ok(Probe { latency_ms: start.elapsed().as_millis(), status: response.status().as_u16() })
@@ -162,6 +171,23 @@ mod tests {
         (address, handle)
     }
     fn route(url: String) -> Route { Route { mode: "proxy".into(), url: Some(url), username: Some("test-user".into()), password: Some("test-password".into()) } }
+
+    #[tokio::test]
+    async fn model_redirects_stop_at_the_configured_origin() {
+        let other_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        other_origin.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/models", other_origin.local_addr().unwrap());
+        let (origin, server) = proxy(&format!("307 Temporary Redirect\r\nLocation: {location}"), "");
+        let result = network_request(Request {
+            id: "redirect-origin".into(), url: format!("{origin}/models"),
+            method: "GET".into(), headers: HashMap::new(), body: None,
+            route: Route { mode: "direct".into(), ..Route::default() },
+        }, Channel::new(|_| Ok(())));
+        let result = tokio::time::timeout(Duration::from_secs(5), result).await.expect("redirect decision stalled");
+        assert_eq!(result.err().unwrap().code, "NETWORK_REDIRECT");
+        server.join().unwrap();
+        assert_eq!(other_origin.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
 
     #[test]
     fn native_route_validation_matches_editor_credentials_and_socks_ports() {

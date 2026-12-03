@@ -22,7 +22,7 @@ For the native desktop app, use `pnpm tauri dev`. Python 3.11+ must be available
 ## Create a Goal
 
 1. Open or create a workspace through the workspace selector. First launch creates a default workspace outside the application and repository directories.
-2. Open **Settings → Model**, enter a chat-completions-compatible API address, API key, and model ID, then save. You can fetch the provider's model list or enter the ID directly. **Save and test** sends a short request to that provider.
+2. Open **Settings → Model**, enter a chat-completions-compatible API address, API key, and model ID, then save. You can fetch the provider's model list or enter the ID directly. **Save and test** requests a short reply. It allows 60 seconds for a local model on `localhost`, `127.0.0.0/8`, or `[::1]` to load, and 10 seconds for other endpoints. **Cancel connection test** stops that request and keeps the saved settings.
 3. Select `red / blue / both` at the upper left. Enter the **Target** separately from the **Goal**. Importing a file or directory through **Samples** preserves an original copy and creates a working copy; entering an external path directly uses that path.
 4. Start the Goal. Time and token budgets are optional and blank by default. Goals and ready actions have no default concurrency cap.
 
@@ -58,9 +58,9 @@ Settings opens as a full page, with categories for workspaces, models, proxy poo
 
 Goals, reports, scripts, and imported samples are stored under the workspace's `.reverselab/` directory. Back up that directory before moving a workspace or upgrading an installed build. Restoring history does not restart interrupted external processes or relocate absolute target paths. Keep application files and workspace data in separate directories. See [workspace storage](WORKSPACES.md).
 
-API keys and proxy credentials are held in local WebView storage without OS-keychain integration. Model-assisted tasks send task context and selected evidence to the endpoint you configure. Python actions run with the current user's permissions. Drafts and reading positions survive navigation during the current workspace session.
+The Windows desktop app encrypts saved model API keys and proxy passwords with the current user's Windows Data Protection API (DPAPI). It migrates older plaintext settings on startup and shows recovery options in Settings if migration fails. In a browser preview, keys and passwords last for the current session. Model-assisted tasks send task context and selected evidence to the endpoint you configure. Python actions run with the current user's permissions. Drafts and reading positions survive navigation during the current workspace session.
 
-For local development, `VITE_LLM_BASE_URL`, `VITE_LLM_API_KEY`, and `VITE_LLM_MODEL` can seed configuration. Vite embeds `VITE_*` values in the frontend build; keep private keys out of distributed builds and public commits.
+For local development, `VITE_LLM_BASE_URL`, `VITE_LLM_API_KEY`, and `VITE_LLM_MODEL` can seed configuration. Distribution builds exclude these variables. Set up the provider in Settings on each install.
 
 Use Open ReverseLab for legal, authorized analysis. Read the [disclaimer](../DISCLAIMER.md). Private samples, targets, reports, credentials, and local screenshots stay outside public changes.
 

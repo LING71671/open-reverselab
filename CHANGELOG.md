@@ -4,6 +4,14 @@
 
 Notable changes to Open ReverseLab.
 
+## [2.0.0-beta4] - Unreleased
+
+- Windows encrypts model keys and proxy passwords with the current user's DPAPI and migrates older settings on startup.
+- Closing the window saves work across open workspaces and stops active tasks. Goal history retains partial observations and usage when a run stops. Reports display the recorded verification status.
+- The model connection test validates the answer and can be cancelled. Loopback endpoints receive up to 60 seconds for cold starts.
+- The Windows packager verifies the installer contents and signed release version before generating updater metadata.
+- Tool readiness probes can specify accepted exit codes, required or forbidden output, and a probe-specific argument list. Thanks to fengye102 for the contribution in #33.
+
 ## [2.0.0-beta3] - 2026-11-26
 
 ### Desktop

@@ -35,8 +35,7 @@ pnpm build
 
 ```sh
 pnpm build
-node --test src/services/goals/goalManager.test.mjs src/engine/tests/pipeline.test.mjs src/engine/tests/dagScheduler.test.mjs tests/*.test.mjs
-node --experimental-strip-types --test tests/*.test.ts
+pnpm test
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 ```
@@ -66,7 +65,9 @@ python scripts/misc/public_release_check.py
 
 已保存模型配置优先。手动配置的提供商使用自己的凭据，不继承其他提供商的环境变量密钥。模型来自已保存配置或明确设置的环境变量 ID；启动模型辅助任务前填写地址、密钥和模型。
 
-Vite 会将 `VITE_*` 值写入前端构建。运行凭据保存在本机设置，不进入版本管理文件和分发构建。提供 Sentry DSN 不会自动开启采集，诊断开关默认关闭。
+本地开发可读取上表中的模型环境变量。分发构建仅从环境中读取公开的 `VITE_SENTRY_DSN`。安装后在设置中填写模型凭据。诊断默认关闭。
+
+浏览器开发时请使用 `http://localhost:1420` 等回环地址。开发 API 检查本机连接和浏览器来源，POST 请求须使用 JSON。
 
 相关契约见[工作区存储](WORKSPACES.zh-CN.md)、[Agent 执行](AGENT_SYSTEM.zh-CN.md)、[错误码](ERROR_CODES.zh-CN.md)、[代理路由](NETWORK.zh-CN.md)与[诊断](DIAGNOSTICS.zh-CN.md)。
 

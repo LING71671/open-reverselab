@@ -60,7 +60,12 @@ export class UpdateController {
     try { this.storage?.setItem(UPDATE_STORAGE_KEY, JSON.stringify(preferences)); } catch { /* The current session preference still applies. */ }
     this.change({ ...snapshot, preferences });
   }
-  initialize = () => this.initialized ||= this.adapter.info().then(info => { this.change({ info }); }).catch(error => { this.change({ phase: "error", error: failure(error, "UPDATE_UNSUPPORTED") }); });
+  initialize = () => this.initialized ||= this.adapter.info().then(info => {
+    this.change({ info, phase: "idle", error: undefined });
+  }).catch(error => {
+    this.initialized = undefined;
+    this.change({ phase: "error", error: failure(error, "UPDATE_UNSUPPORTED") });
+  });
   setAutomatic = (automatic: boolean) => this.preferences({ automatic });
   setChannel = (channel: UpdateChannel) => {
     if (!["stable", "beta"].includes(channel) || channel === this.state.preferences.channel || ["checking", "downloading", "installing"].includes(this.state.phase)) return;

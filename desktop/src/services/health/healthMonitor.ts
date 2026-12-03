@@ -6,6 +6,7 @@ import type {
 
 type FailureRule = Omit<ClassifiedFailure, "code" | "detail" | "layer"> & { layer?: HealthLayer };
 const RULES: Record<HealthCode, FailureRule> = {
+  NETWORK_REDIRECT: { layer: "model", severity: "error", retryable: false, recovery: "configure", reason: "模型服务重定向被拒绝，请配置最终端点地址" },
   INPUT_INVALID: { layer: "goal", severity: "warning", retryable: false, recovery: "revise", reason: "输入无效" },
   MODEL_AUTH: { layer: "model", severity: "error", retryable: false, recovery: "configure", reason: "模型认证失败" },
   MODEL_QUOTA: { layer: "model", severity: "error", retryable: false, recovery: "configure", reason: "模型额度不足" },

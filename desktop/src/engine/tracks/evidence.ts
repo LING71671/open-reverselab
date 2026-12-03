@@ -21,9 +21,10 @@ export function verifyTargetEvidence(ctx: PipelineContext, result?: PythonExecRe
       }
     } catch { /* Only the structured observation line is considered. */ }
   }
-  const normalizePath = (value: string) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   const expectedTarget = ctx.target;
-  const targetMatches = typeof evidence?.target === "string" && normalizePath(evidence.target) === normalizePath(expectedTarget);
+  // The built-in measurement returns the target identifier passed to it.
+  // Lowercasing paths or changing separators can merge distinct files.
+  const targetMatches = typeof evidence?.target === "string" && evidence.target === expectedTarget;
   const expectedHash = ctx.triage?.sha256?.toLowerCase();
   const hashMatches = !!expectedHash && /^[a-f0-9]{64}$/.test(expectedHash) && evidence?.sha256?.toLowerCase() === expectedHash;
   const evidenceAccepted = executionSucceeded && targetMatches && hashMatches;

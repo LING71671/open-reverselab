@@ -15,6 +15,7 @@ export function ProxyPane() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [testingAll, setTestingAll] = useState(false);
+  const [saving, setSaving] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const editorTrigger = useRef<HTMLButtonElement | null>(null);
   const closeEditor = () => {
@@ -23,9 +24,18 @@ export function ProxyPane() {
   };
   const dirty = JSON.stringify(draft) !== JSON.stringify(snapshot.config);
   const update = (config: ProxyConfig) => { setDraft(config); setMessage(""); setError(""); };
-  const save = () => {
-    try { proxyPool.save(draft); setDraft(structuredClone(proxyPool.getSnapshot().config)); setError(""); setMessage("已保存，用于后续请求"); return true; }
+  const save = async () => {
+    setSaving(true);
+    try { await proxyPool.save(draft); setDraft(structuredClone(proxyPool.getSnapshot().config)); setError(""); setMessage("已保存，用于后续请求"); return true; }
     catch (err) { setError(err instanceof Error ? err.message : "保存失败"); return false; }
+    finally { setSaving(false); }
+  };
+  const recover = async () => {
+    setSaving(true); setError(""); setMessage("");
+    try {
+      await proxyPool.initializeCredentials();
+      setDraft(structuredClone(proxyPool.getSnapshot().config));
+    } finally { setSaving(false); }
   };
   const saveNode = () => {
     if (!editor) return;
@@ -37,18 +47,20 @@ export function ProxyPane() {
     } catch (err) { setError(err instanceof Error ? err.message : "节点配置无效"); }
   };
   const test = async (id?: string) => {
-    if (dirty && !save()) return;
+    if (dirty && !await save()) return;
     setError("");
     try {
       if (id) { await testProxy(id, testUrl); return; }
       setTestingAll(true);
-      const pending = [...proxyPool.getSnapshot().config.nodes.filter(node => node.enabled)];
+      const { config, unavailableNodeIds } = proxyPool.getSnapshot();
+      const pending = config.nodes.filter(node => node.enabled && !unavailableNodeIds.includes(node.id));
+      if (!pending.length) throw new Error("启用的节点需要先恢复或重新填写密码");
       // Two workers keep testing bounded even for a large imported pool.
       await Promise.all([0, 1].map(async () => { while (pending.length) { const node = pending.shift(); if (node) await testProxy(node.id, testUrl); } }));
     } catch (err) { setError(err instanceof Error ? err.message : "连接测试失败"); }
     finally { setTestingAll(false); }
   };
-  return <section className="network-pane settings-fields" id="settings-network" role="tabpanel" aria-labelledby="settings-tab-network">
+  return <section className="network-pane settings-fields" id="settings-network" role="tabpanel" aria-labelledby="settings-tab-network" aria-busy={saving} inert={saving}>
     <div className="proxy-routes">
       {(["model", "tools"] as NetworkScope[]).map(scope => <div className="proxy-route" key={scope}>
         <label>{scope === "model" ? "模型请求" : "Python 目标访问"}<Select label={`${scope === "model" ? "模型请求" : "Python 目标访问"}代理策略`} value={draft[scope].mode} onChange={value => update({ ...draft, [scope]: { ...draft[scope], mode: value as ProxyMode } })} options={policies.filter(([mode]) => scope !== "tools" || mode !== "failover").map(([value, label]) => ({ value, label }))} /></label>
@@ -72,7 +84,8 @@ export function ProxyPane() {
       <div className="proxy-editor-actions"><button type="button" className="text-button" onClick={() => { closeEditor(); setError(""); }}><X size={14} />取消编辑</button><button type="button" className="secondary-button" onClick={saveNode}><Check size={14} />完成</button></div>
     </div>}
     <div className="proxy-test"><label>测试地址<input type="url" value={testUrl} spellCheck={false} onChange={event => setTestUrl(event.target.value)} /></label><button type="button" className="secondary-button" disabled={!isTauri() || !draft.nodes.some(node => node.enabled) || testingAll || Boolean(editor)} onClick={() => void test()}>{testingAll && <Loader2 size={14} className="loading-spinner" />}{testingAll ? "正在测试" : "测试启用节点"}</button></div>
-    <small>SOCKS5 用于模型请求；Python 使用 HTTP(S) 代理。账号密码保存在本机应用存储中，未加密。</small>
+    <small>SOCKS5 用于模型请求，Python 使用 HTTP(S) 代理。{proxyPool.protectsPasswords ? "代理密码由 Windows 当前用户加密保存。" : "代理密码仅在本次会话使用，重新打开后需要填写。"}</small>
+    {snapshot.credentialError && <div className="proxy-error" role="alert"><p>{snapshot.credentialError}</p><button type="button" className="text-button" disabled={dirty || Boolean(editor)} onClick={() => void recover()}>重试恢复凭据</button></div>}
     {!isTauri() && <small>浏览器可编辑配置；连接测试和代理路由需在桌面应用中使用。</small>}
     {error && <p className="proxy-error" role="alert">{error}</p>}
     {message && <p role="status" className="proxy-saved">{message}</p>}

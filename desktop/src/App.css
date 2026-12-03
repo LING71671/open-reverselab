@@ -51,6 +51,7 @@ input, textarea { user-select: text; }
 .primary-button { background: var(--text-primary); color: var(--bg-canvas); padding-inline: 15px; }
 .primary-button:hover:not(:disabled) { opacity: .87; }
 .desktop-app { height: 100dvh; display: flex; flex-direction: column; }
+.window-close-notice { position: fixed; z-index: 1000; inset: auto 16px 16px auto; max-width: min(420px, 90vw); padding: 12px; border: 1px solid var(--border-subtle); border-radius: 7px; background: var(--bg-canvas); box-shadow: var(--shadow); overflow-wrap: anywhere; }
 .app-titlebar { height: 48px; display: flex; align-items: center; padding: 0 20px; background: var(--bg-elevated); flex-shrink: 0; user-select: none; }
 .app-brand { display: inline-flex; align-items: center; gap: 10px; color: var(--text-primary); font-weight: 650; font-size: 16px; line-height: 1; letter-spacing: -.4px; pointer-events: none; }
 .app-brand svg { display: block; flex-shrink: 0; }

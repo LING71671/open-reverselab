@@ -179,6 +179,8 @@ pub async fn update_install(state: State<'_, UpdateState>) -> Result<(), UpdateE
     let mut slot = state.0.try_lock().map_err(|_| fault("UPDATE_BUSY", "An update operation is already running"))?;
     let update = slot.update.clone().ok_or_else(|| fault("UPDATE_NOT_READY", "Check for an update first"))?;
     if slot.bytes.is_none() { return Err(fault("UPDATE_NOT_READY", "Download and verify the update first")); }
+    let workspace_permit = crate::WORKSPACE_ACTIVITY.try_write()
+        .map_err(|_| fault("UPDATE_TASKS_ACTIVE", "Workspace operations are still running"))?;
     {
         let executions = crate::EXECUTIONS.get_or_init(Default::default).lock().map_err(|_| fault("UPDATE_BUSY", "Execution state unavailable"))?;
         if !executions.is_empty() { return Err(fault("UPDATE_TASKS_ACTIVE", "Python work is still running")); }
@@ -186,7 +188,10 @@ pub async fn update_install(state: State<'_, UpdateState>) -> Result<(), UpdateE
         if crate::network::has_active_requests() { INSTALLING.store(false, Ordering::SeqCst); return Err(fault("UPDATE_TASKS_ACTIVE", "Network requests are still running")); }
     }
     let bytes = slot.bytes.take().unwrap();
-    let outcome = tauri::async_runtime::spawn_blocking(move || update.install(bytes)).await;
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let _permit = workspace_permit;
+        update.install(bytes)
+    }).await;
     INSTALLING.store(false, Ordering::SeqCst);
     outcome.map_err(|e| fault("UPDATE_INSTALL", e.to_string()))?.map_err(|e| classify(e, "UPDATE_INSTALL"))
 }

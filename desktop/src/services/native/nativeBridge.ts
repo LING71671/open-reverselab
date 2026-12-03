@@ -121,6 +121,15 @@ export interface PythonExecResult {
 }
 
 export class NativeBridge {
+  private workspaceWrites = new Set<Promise<unknown>>();
+  private workspaceClosing = false;
+
+  public setWorkspaceClosing(closing: boolean) { this.workspaceClosing = closing; }
+
+  public async waitForWorkspaceWrites() {
+    const results = await Promise.allSettled(this.workspaceWrites);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
   /** Local package and MCP services share their cancellable JSON protocol in both hosts. */
   private async extensionService<T>(service: "extensions" | "mcp", request: Record<string, unknown>, options: ExecutionOptions = {}): Promise<T> {
     if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -147,10 +156,23 @@ export class NativeBridge {
   public extensions<T>(request: Record<string, unknown>, options: ExecutionOptions = {}): Promise<T> { return this.extensionService<T>("extensions", request, options); }
   public mcp<T>(request: Record<string, unknown>, options: ExecutionOptions = {}): Promise<T> { return this.extensionService<T>("mcp", request, options); }
 
-  public async workspace<T>(request: Record<string, unknown>): Promise<T> {
+  public workspace<T>(request: Record<string, unknown>): Promise<T> {
+    const readOnly = request.action === "list" || request.action === "samples" || request.action === "load";
+    if (this.workspaceClosing && !readOnly && request.action !== "save") return Promise.reject(new Error("正在关闭工作区"));
+    const operation = this.workspaceRequest<T>(request);
+    if (readOnly) return operation;
+    this.workspaceWrites.add(operation);
+    return operation.finally(() => this.workspaceWrites.delete(operation));
+  }
+
+  private async workspaceRequest<T>(request: Record<string, unknown>): Promise<T> {
     const native = await tryTauriInvoke<T>("workspace_operation", { request });
     if (native !== undefined) return native;
-    const response = await fetch("/api/workspace", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
+    const legacy = request.action === "legacy-report";
+    const input = legacy ? { ...(request.report as Record<string, unknown>), workspaceRoot: request.root } : request;
+    const response = await fetch(legacy ? "/api/system/save-report" : "/api/workspace", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+    });
     let payload;
     try { payload = await response.json(); }
     catch { throw new Error(`工作区服务响应无效（HTTP ${response.status}），请确认本地服务已启动`); }
@@ -263,7 +285,7 @@ export class NativeBridge {
   }
 
   /**
-   * Persist analysis report and script to reports/ and exports/
+   * Save Goal artifacts in their workspace. Older callers use the default workspace.
    */
   public async saveReport(data: {
     target: string;
@@ -278,26 +300,9 @@ export class NativeBridge {
     workspaceRoot?: string;
     goalVerification?: unknown;
   }): Promise<{ status: string; report_path?: string; script_path?: string }> {
-    if (data.workspaceRoot) return this.workspace({ action: "report", root: data.workspaceRoot, report: data });
-    const tauriRes = await tryTauriInvoke<any>("save_analysis_report", data);
-    if (tauriRes && tauriRes.status === "saved") {
-      return tauriRes;
-    }
-
-    try {
-      const res = await fetch("/api/system/save-report", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-      });
-      if (res.ok) {
-        return await res.json();
-      }
-    } catch {
-      // ignore
-    }
-
-    return { status: "offline" };
+    if (data.workspaceRoot && data.goalId) return this.workspace({ action: "report", root: data.workspaceRoot, report: data });
+    const saved = this.workspace<{ status: string; report_path?: string; script_path?: string }>({ action: "legacy-report", root: data.workspaceRoot, report: data });
+    return usesNativeNetwork() ? saved : saved.catch(() => ({ status: "offline" }));
   }
 }
 

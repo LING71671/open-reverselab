@@ -51,13 +51,17 @@ The Tauri `workspace_operation` command and development `POST /api/workspace` en
 | `save` | `root`, `snapshot` | Atomically replace the Goal snapshot |
 | `report` | `root`, `report` | Save a report and observation script |
 
+Older clients can still call `save_analysis_report` or `POST /api/system/save-report`. Each call saves a separate report and script in the specified workspace, or in the default workspace when omitted. The returned `report_path` and `script_path` are absolute paths under `.reverselab/reports/legacy/` and `.reverselab/exports/legacy/`.
+
 JSON persistence writes a temporary file, flushes it, and atomically replaces the destination. Shared registry and snapshot writes use a local file lock; the frontend also serializes writes per workspace. Locks prevent overlapping writes but do not merge competing records from multiple instances. Use one writing application instance per workspace.
 
 Reports and scripts are saved separately from Goal snapshots. A failure to save them is surfaced as a storage failure. Before installing an application update, the runtime waits for loaded workspace writes to finish; see [UPDATES.md](UPDATES.md).
 
 ## Recovery and moving workspaces
 
-When loading history, previous `running` or `queued` Goals become `cancelled`, with interrupted progress and steps marked accordingly. Loading does not restart external processes. Create a new Goal to continue analysis. Normal operations save records asynchronously, so writes still pending when a process terminates can be lost.
+Closing the native window stops active and queued Goals and waits for all open workspaces to save. If a save fails, the window stays open and identifies the workspace. Resolve the storage error and retry closing. Stopped Goals retain their partial evidence.
+
+After an unexpected process exit, loading history marks interrupted Goals, progress and steps as stopped. Create a new Goal to continue analysis. A forced exit can lose pending writes.
 
 Workspaces contain private samples, targets, logs, and reports and stay outside the public repository. Back up the complete `.reverselab` directory. Current snapshots contain absolute target and report paths. After moving a workspace, select the target again; automatic path relocation is not implemented.
 

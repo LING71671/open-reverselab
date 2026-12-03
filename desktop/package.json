@@ -2,12 +2,13 @@
   "name": "desktop",
   "private": true,
   "license": "Apache-2.0",
-  "version": "2.0.0-beta3",
+  "version": "2.0.0-beta4",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:desktop": "dev-desktop.bat",
-    "build": "tsc && vite build",
+    "build": "tsc && tsc -p tsconfig.node.json && vite build",
+    "test": "node --experimental-strip-types --test src/services/goals/*.test.mjs src/engine/tests/*.test.mjs tests/*.test.mjs tests/*.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },
@@ -35,6 +36,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/cli": "^2",
+    "@types/node": "^22.20.7",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",

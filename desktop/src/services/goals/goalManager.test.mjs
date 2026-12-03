@@ -19,6 +19,36 @@ const storage = (entries = []) => {
 const session = (manager, id) => manager.getSnapshot().sessions.find((entry) => entry.id === id);
 const progress = (status = "completed") => ({ status, maxDurationMs: 1000, maxTokens: 1000, elapsedMs: 10, tokensUsed: 10, attempts: 1 });
 
+test("stopping a live stream captures its last usage and the time the user stopped it", async t => {
+  let clock = 100;
+  t.mock.method(performance, "now", () => clock);
+  const drained = deferred();
+  const manager = new GoalManager(async (_request, callbacks, signal) => {
+    callbacks.onRunProgress({ ...progress("running"), tokensUsed: 0 });
+    callbacks.onToken("Partial reader note");
+    signal.addEventListener("abort", () => callbacks.onRunProgress({
+      ...progress("cancelled"), tokensUsed: 73, usageEstimated: true, reason: "from adapter",
+    }), { once: true });
+    await drained.promise;
+    callbacks.onToken("late adapter output");
+    throw new Error("late adapter error");
+  });
+  const id = manager.submit("reading-list.txt", "count desks", "blue");
+  clock += 37_000;
+  manager.cancel(id);
+  clock += 9_000;
+  drained.resolve();
+  await tick();
+  const record = manager.getSnapshot().records[id];
+  assert.equal(record.progress.status, "cancelled");
+  assert.equal(record.progress.elapsedMs, 37_000);
+  assert.equal(record.progress.tokensUsed, 73);
+  assert.equal(record.progress.usageEstimated, true);
+  assert.equal(record.progress.reason, "用户已停止任务");
+  assert.equal(record.messages.at(-1).content, "Partial reader note");
+  assert.ok(!record.logs.some(log => log.message.includes("late adapter error")));
+});
+
 test("renamed drafts keep their title when submitted and restored", async () => {
   const saved = storage();
   const manager = new GoalManager(async (_request, callbacks) => callbacks.onRunProgress(progress()), saved);
@@ -294,6 +324,58 @@ test("interrupted history stops messages and health traces even before progress 
   assert.equal(snapshot.records.interrupted.healthEvents.at(-1).status, "cancelled");
 });
 
+test("continuous event updates still save the latest partial transcript", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const saved = storage();
+  const gate = deferred();
+  let callbacks;
+  const manager = new GoalManager(async (_request, updates) => { callbacks = updates; await gate.promise; }, saved);
+  const id = manager.submit("fixture.txt", "Read text", "blue");
+  for (let part = 1; part <= 4; part++) {
+    callbacks.onToken(`part-${part}`);
+    t.mock.timers.tick(60);
+  }
+  const history = JSON.parse(saved.getItem("reverselab_goals_v2"));
+  assert.equal(history.records[id].messages.at(-1).content, "part-3");
+  assert.equal(history.sessions[0].status, "running");
+  gate.resolve(); await tick();
+});
+
+test("a malformed restored transcript cannot replace the saved history with a partial snapshot", () => {
+  const history = JSON.stringify({ sessions: [{ id: "x", track: "blue" }], records: { x: { messages: {} } } });
+  const saved = storage([["reverselab_goals_v2", history]]);
+  assert.throws(() => new GoalManager(async () => {}, saved), /历史格式无效/);
+  assert.equal(saved.getItem("reverselab_goals_v2"), history);
+});
+
+test("stopping a goal closes pending tools, steps, diagnostics and health traces before saving", async () => {
+  const saved = storage();
+  const gate = deferred();
+  const manager = new GoalManager(async (request, updates) => {
+    updates.onToken("partial evidence");
+    updates.onToolCall({ id: "t", title: "Read fixture", status: "running", output: { observed: "prefix" } });
+    updates.onStepNode({ id: "s", title: "Read", detail: "first bytes", status: "running" });
+    updates.onDiagnosticUpdate({ stageId: "s", status: "running" });
+    updates.onHealthEvent({ eventId: "s", goalId: request.id, layer: "tool", status: "running", timestamp: 1 });
+    await gate.promise;
+  }, saved);
+  const id = manager.submit("fixture.txt", "Read text", "blue");
+  manager.cancel(id); gate.resolve(); await tick();
+  const check = record => {
+    const message = record.messages.at(-1);
+    assert.equal(message.content, "partial evidence");
+    assert.equal(message.toolCalls[0].status, "failed");
+    assert.deepEqual(message.toolCalls[0].output, { observed: "prefix" });
+    assert.equal(record.steps[0].status, "failed");
+    assert.match(record.steps[0].detail, /first bytes/);
+    assert.equal(record.diagnostics.s.status, "skipped");
+    assert.equal(message.diagnostics.s.status, "skipped");
+    assert.deepEqual(record.healthEvents.map(event => event.status), ["running", "cancelled"]);
+  };
+  check(manager.getSnapshot().records[id]);
+  check(new GoalManager(async () => assert.fail("Restoration ran a goal"), saved).getSnapshot().records[id]);
+});
+
 test("asynchronous persistence failures remain visible until the latest disk write succeeds", async () => {
   const writes = [];
   const saved = { ...storage(), setItem: () => new Promise((resolve, reject) => writes.push({ resolve, reject })) };
@@ -315,6 +397,35 @@ test("asynchronous persistence failures remain visible until the latest disk wri
   writes[2].reject(new Error("older failed write"));
   await tick();
   assert.equal(manager.getSnapshot().persistenceError, undefined);
+});
+
+test("closing stops queued and active goals and preserves partial output from an unsettled runner", async () => {
+  const saved = storage();
+  const gate = deferred();
+  let signal;
+  const manager = new GoalManager(async (_request, updates, cancel) => {
+    signal = cancel;
+    updates.onToken("partial text");
+    await gate.promise;
+    updates.onToken("late result");
+    updates.onRunProgress(progress("completed"));
+  }, saved, 1);
+  const active = manager.submit("a.txt", "Read A", "blue");
+  const queued = manager.submit("b.txt", "Read B", "blue");
+  manager.setClosing(true);
+  assert.equal(signal.aborted, true);
+  assert.throws(() => manager.submit("c.txt", "Read C", "blue"), /关闭/);
+  assert.equal(manager.getWorkloadCount(), 1);
+  manager.flush();
+  const history = JSON.parse(saved.getItem("reverselab_goals_v2"));
+  assert.deepEqual(history.sessions.map(goal => goal.status), ["cancelled", "cancelled"]);
+  assert.equal(history.records[active].messages.at(-1).content, "partial text");
+  assert.equal(history.records[queued].messages.length, 1);
+  manager.setClosing(false);
+  gate.resolve(); await tick();
+  assert.equal(manager.getWorkloadCount(), 0);
+  assert.equal(session(manager, active).status, "cancelled");
+  assert.equal(manager.getSnapshot().records[active].messages.at(-1).content, "partial text");
 });
 
 test("health subscribers receive live accepted events without replaying history or late callbacks", async () => {

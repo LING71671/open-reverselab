@@ -72,6 +72,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: pnpm/action-setup@v4
         with:
           version: 11.14.0
@@ -86,6 +89,7 @@ jobs:
         working-directory: desktop
       - name: Goal, pipeline and runtime tests
         working-directory: desktop
-        run: |
-          node --test src/services/goals/goalManager.test.mjs src/engine/tests/pipeline.test.mjs tests/*.test.mjs
-          node --experimental-strip-types --test tests/*.test.ts
+        run: pnpm test
+      - name: Native desktop tests
+        working-directory: desktop
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --example verify_update_artifact

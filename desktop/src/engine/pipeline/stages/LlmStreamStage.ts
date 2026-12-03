@@ -1,6 +1,6 @@
 import { PipelineStage, PipelineContext, PipelineCallbacks, StageDiagnostic } from "../../../core";
-import { llmService } from "../../../services/llm/llmService";
-import { modelFetch, modelResponseError, usesNativeNetwork } from "../../../services/network/networkService";
+import { llmService, resolveModelUrl } from "../../../services/llm/llmService";
+import { modelFetch, modelProviderError, modelResponseError } from "../../../services/network/networkService";
 import { buildAnalysisMessages, estimateMessageTokens, refreshMcpTools } from "../analysisPrompt";
 import { parseAcceptancePlan } from "../goalVerifier";
 import { HealthFault } from "../../../core/contracts/health";
@@ -32,10 +32,7 @@ export class LlmStreamStage implements PipelineStage {
   private async generate(ctx: PipelineContext, callbacks: PipelineCallbacks, requestSignal: AbortSignal): Promise<void> {
     const startTime = Date.now();
     const activeProvider = ctx.state.modelSnapshot?.provider || llmService.getActiveProvider();
-    let baseUrl =
-      activeProvider?.baseUrl ||
-      (import.meta.env.VITE_LLM_BASE_URL as string) ||
-      "";
+    const baseUrl = activeProvider?.baseUrl;
     if (!baseUrl) {
       ctx.state.globalBlocker = true;
       throw new Error("尚未配置模型服务");
@@ -43,15 +40,6 @@ export class LlmStreamStage implements PipelineStage {
     const apiKey = ctx.state.modelSnapshot ? activeProvider?.apiKey || "" : activeProvider?.apiKey || llmService.getApiKey();
     const model = ctx.state.modelSnapshot?.model || llmService.getModel();
 
-    // In dev mode, route through Vite proxy to avoid CORS preflight issues
-    if (
-      import.meta.env.DEV && !usesNativeNetwork() &&
-      (baseUrl.includes("tokenrhythm.studio") || baseUrl.startsWith("/api/llm"))
-    ) {
-      baseUrl = `/api/llm/v1`;
-    }
-
-    const cleanBase = baseUrl.replace(/\/+$/, "");
     await refreshMcpTools(ctx);
     const messagesPayload = buildAnalysisMessages(ctx);
     const inputEstimate = estimateMessageTokens(messagesPayload);
@@ -73,7 +61,7 @@ export class LlmStreamStage implements PipelineStage {
     let titleSent = false;
 
     try {
-      const url = `${cleanBase}/chat/completions`;
+      const url = resolveModelUrl(baseUrl, "/chat/completions");
       chargedInput = true;
       ctx.budget.tokensUsed = previousUsage + inputEstimate;
       ctx.budget.usageEstimated = true;
@@ -112,9 +100,10 @@ export class LlmStreamStage implements PipelineStage {
         let json;
         try { json = JSON.parse(trimmed.slice(5).trim()); } catch { return; }
         if (!json || typeof json !== "object") return;
-        if (json.error) throw Object.assign(new Error(JSON.stringify(json.error)), { status: json.error.status });
-        if (typeof json.usage?.total_tokens === "number" && json.usage.total_tokens >= 0) {
+        if (json.error) throw modelProviderError(json.error);
+        if (Number.isSafeInteger(json.usage?.total_tokens) && json.usage.total_tokens >= 0) {
           ctx.budget.tokensUsed = previousUsage + json.usage.total_tokens;
+          ctx.budget.usageEstimated = previousEstimated || !!ctx.state.priorEstimatedUsage;
           actualUsage = true;
         }
         const choice = json.choices?.[0];

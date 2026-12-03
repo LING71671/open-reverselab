@@ -24,6 +24,7 @@ Snapshots combine the latest event of each branch/agent/node trace within the re
 | PROXY_UNAVAILABLE | model / tool | No enabled proxy node is available | Check nodes or wait for cooldown |
 | NETWORK_TIMEOUT | model / tool | Network request timed out | Check the connection and retry |
 | NETWORK_FAILED | model / tool | An established request was interrupted | Inspect the result before resending |
+| NETWORK_REDIRECT | model | The model endpoint returned a disallowed redirect | Configure the final endpoint URL |
 | KB_UNAVAILABLE | kb | Knowledge service is unavailable | Check the knowledge configuration |
 | KB_DOC_MISSING | kb | An indexed document is missing | Select another reference |
 | TOOL_MISSING | tool | An execution dependency is missing | Check local tool configuration |
@@ -43,6 +44,8 @@ Snapshots combine the latest event of each branch/agent/node trace within the re
 Sources can raise `HealthFault` with an explicit code. Classification prefers an explicit code, then uses HTTP status and known error text. Proxy and network codes retain the originating layer. Goal budgets are optional; the presence of a budget error code does not imply a default limit.
 
 ## Status and results
+
+Model HTTP errors, streamed error events, and completion error envelopes can carry provider-supplied text. Their entries in health events and Goal history contain only a local description, an available numeric status, and recognized error codes. For example, a 429 response with the structured code `insufficient_quota` produces `MODEL_QUOTA`.
 
 | Status | Meaning |
 | --- | --- |

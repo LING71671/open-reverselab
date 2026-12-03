@@ -1,4 +1,5 @@
-import { modelFetch, modelResponseError, usesNativeNetwork } from "../network/networkService";
+import { supportsProtectedSettings, sealSettings, openSettings, isSealedSettings } from "../settings/protectedSettings";
+import { modelFetch, modelProviderError, modelResponseError, usesNativeNetwork } from "../network/networkService";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
@@ -25,18 +26,83 @@ export interface ProviderConfig {
   model?: string;
 }
 
-interface SavedProvider extends ProviderConfig {
-  models?: string[];
+interface SavedProvider extends ProviderConfig { models?: string[] }
+
+export function resolveModelUrl(base: string, path: string): string {
+  const cleanBase = base.replace(/\/+$/, "");
+  if (import.meta.env.DEV && !usesNativeNetwork() &&
+      ["/api/llm", "/api/llm/v1", "https://tokenrhythm.studio", "https://tokenrhythm.studio/v1"].includes(cleanBase)) {
+    return `/api/llm/v1${path}`;
+  }
+  return `${cleanBase}${path}`;
+}
+
+function readPreference(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function isLocalModelEndpoint(baseUrl: string): boolean {
+  try {
+    const endpoint = new URL(baseUrl);
+    if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password) return false;
+    const host = endpoint.hostname;
+    return host === "localhost" || host === "localhost." || host === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(host);
+  } catch { return false; }
+}
+
+/** The settings probe requests five tokens and expects one non-streaming completion. */
+async function validateHealthResponse(response: Response, signal: AbortSignal, model: string): Promise<void> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("模型测试响应为空");
+  const limit = 64 * 1024;
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  const decoder = new TextDecoder();
+  let text = "", bytes = 0;
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() === "text/event-stream") {
+      throw new Error("模型测试需要非流式 JSON 响应");
+    }
+    if (Number(response.headers.get("content-length")) > limit) throw new Error("模型测试响应超过 64 KiB");
+    while (!signal.aborted) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try { chunk = await reader.read(); }
+      catch { signal.throwIfAborted(); throw new Error("读取模型测试响应失败"); }
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > limit) throw new Error("模型测试响应超过 64 KiB");
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    signal.throwIfAborted();
+    let data;
+    try { data = JSON.parse(text + decoder.decode()); }
+    catch { throw new Error("模型测试响应不是有效的 JSON"); }
+    if (data?.error != null) throw modelProviderError(data.error);
+    if (!model) {
+      if (!Array.isArray(data?.data)) throw new Error("模型测试响应缺少模型列表");
+      return;
+    }
+    const message = Array.isArray(data?.choices) && data.choices[0]?.message;
+    if (!message || (message.role !== undefined && message.role !== "assistant") ||
+        ![message.content, message.reasoning_content].some(value => typeof value === "string" && value.trim())) {
+      throw new Error("模型测试响应缺少有效的助手回答");
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+    reader.releaseLock();
+  }
 }
 
 export function deriveProviderName(urlOrHost: string): string {
   try {
     const raw = urlOrHost.startsWith("http") ? new URL(urlOrHost).hostname : urlOrHost;
-    if (raw.includes("tokenrhythm.studio")) return "TokenRhythm";
-    if (raw.includes("openai.com")) return "OpenAI";
-    if (raw.includes("anthropic.com")) return "Anthropic";
-    if (raw.includes("deepseek.com")) return "DeepSeek";
-    if (raw.includes("siliconflow.cn")) return "SiliconFlow";
+    const belongsTo = (domain: string) => raw === domain || raw.endsWith(`.${domain}`);
+    if (belongsTo("tokenrhythm.studio")) return "TokenRhythm";
+    if (belongsTo("openai.com")) return "OpenAI";
+    if (belongsTo("anthropic.com")) return "Anthropic";
+    if (belongsTo("deepseek.com")) return "DeepSeek";
+    if (belongsTo("siliconflow.cn")) return "SiliconFlow";
     return raw.replace(/^api\./, "").split(".")[0] || "Custom";
   } catch {
     return "Custom";
@@ -48,138 +114,196 @@ export class LlmService {
   private activeProviderId: string = "";
   private defaultModel: string;
 
+  private credentialWrites: Promise<void> = Promise.resolve();
+  private activeWrite?: Promise<void>;
+  private initialized = false;
+  private credentialIssue: "locked" | "migration" | null = null;
+  private storedProviders: string | null = null;
+
   constructor() {
-    const savedModel = localStorage.getItem("reverselab_model");
+    const savedModel = readPreference("reverselab_model");
     this.defaultModel = (savedModel ?? (import.meta.env.VITE_LLM_MODEL as string) ?? "").trim();
-
-    this.loadProviders();
   }
 
-  private loadProviders(): void {
-    const raw = localStorage.getItem("reverselab_providers");
-    if (raw) {
+  private serialize(change: () => Promise<void>): Promise<void> {
+    const operation = this.credentialWrites.then(change);
+    this.activeWrite = operation;
+    const settled = () => { if (this.activeWrite === operation) this.activeWrite = undefined; };
+    this.credentialWrites = operation.then(settled, settled);
+    return operation;
+  }
+
+  public waitForCredentialWrites(): Promise<void> { return this.activeWrite ?? Promise.resolve(); }
+
+  public initializeCredentials(): Promise<void> {
+    return this.serialize(async () => {
+      if (this.initialized && !this.credentialIssue) return;
+      const raw = readPreference("reverselab_providers");
+      this.storedProviders = raw;
+      let records: unknown = [];
+      let encrypted = false;
       try {
-        this.providers = JSON.parse(raw);
+        if (raw) records = JSON.parse(raw);
+        encrypted = isSealedSettings(records);
+        if (encrypted) {
+          if (!supportsProtectedSettings()) throw new Error();
+          records = JSON.parse(await openSettings("model", records));
+          if (!Array.isArray(records)) throw new Error();
+        }
       } catch {
-        this.providers = [];
+        this.credentialIssue = "locked";
+        return;
       }
-    }
-
-    // Upgrade any generic "Default" / "默认" names to real provider name derived from baseUrl
-    let updated = false;
-    for (const p of this.providers) {
-      if (!p.name || p.name === "Default" || p.name === "默认") {
-        p.name = deriveProviderName(p.baseUrl);
-        updated = true;
+      const saved = Array.isArray(records) ? records : [];
+      const valid = saved.filter(p => p && typeof p.id === "string" && p.id.trim() &&
+        typeof p.baseUrl === "string" && p.baseUrl.trim() &&
+        (p.name == null || typeof p.name === "string") && (p.apiKey == null || typeof p.apiKey === "string") &&
+        (p.model === undefined || typeof p.model === "string"));
+      if (encrypted && valid.length !== saved.length) {
+        this.credentialIssue = "locked";
+        return;
       }
-    }
-
-    // If no providers in storage, seed ONLY from actual environment variables if present
-    if (this.providers.length === 0 && import.meta.env.VITE_LLM_BASE_URL) {
-      const envUrl = import.meta.env.VITE_LLM_BASE_URL as string;
-      const envKey = (import.meta.env.VITE_LLM_API_KEY as string) || "";
-      const initial: ProviderConfig = {
-        id: "env-provider",
-        name: deriveProviderName(envUrl),
-        baseUrl: envUrl,
-        apiKey: envKey,
-      };
-      this.providers = [initial];
-      updated = true;
-    }
-
-    const savedActiveId = localStorage.getItem("reverselab_active_provider_id");
-    if (savedActiveId && this.providers.some((p) => p.id === savedActiveId)) {
-      this.activeProviderId = savedActiveId;
-    } else {
-      this.activeProviderId = this.providers[0]?.id || "";
-    }
-    const active = this.getActiveProvider();
-    if (active && active.model === undefined && this.defaultModel) {
-      active.model = this.defaultModel;
-      updated = true;
-    }
-    if (updated) this.saveProviders();
+      this.providers = valid.map(p => ({
+          id: p.id, baseUrl: p.baseUrl,
+          name: !p.name || p.name === "Default" || p.name === "默认" ? deriveProviderName(p.baseUrl) : p.name,
+          ...(p.apiKey ? { apiKey: p.apiKey } : {}),
+          ...(p.model !== undefined ? { model: p.model } : {}),
+          ...(Array.isArray(p.models) ? { models: p.models.filter((id: unknown) => typeof id === "string") } : {}),
+        }));
+      const envUrl = import.meta.env.VITE_LLM_BASE_URL as string | undefined;
+      const migrateLegacyKeys = !encrypted && this.providers.some(p => p.apiKey);
+      if (!this.providers.length && envUrl) {
+        this.providers.push({ id: "env-provider", name: deriveProviderName(envUrl), baseUrl: envUrl,
+          apiKey: import.meta.env.VITE_LLM_API_KEY as string | undefined });
+      }
+      const savedId = readPreference("reverselab_active_provider_id");
+      this.activeProviderId = this.providers.find(p => p.id === savedId)?.id || this.providers[0]?.id || "";
+      const active = this.providers.find(p => p.id === this.activeProviderId);
+      const migrateLegacyModel = Boolean(raw && active && active.model === undefined && this.defaultModel);
+      if (active && active.model === undefined && this.defaultModel) active.model = this.defaultModel;
+      this.initialized = true;
+      this.credentialIssue = null;
+      if (migrateLegacyKeys || migrateLegacyModel) {
+        try { await this.persist(this.providers); }
+        catch { this.credentialIssue = "migration"; }
+      }
+    });
   }
 
-  private saveProviders(): void {
-    localStorage.setItem("reverselab_providers", JSON.stringify(this.providers));
+  public getCredentialIssue() { return this.credentialIssue; }
+
+  public clearUnreadableProviders(): Promise<void> {
+    return this.serialize(async () => {
+      if (this.credentialIssue !== "locked") return;
+      this.checkStoredProviders();
+      localStorage.removeItem("reverselab_providers");
+      this.storedProviders = null;
+      this.providers = [];
+      this.activeProviderId = "";
+      this.credentialIssue = null;
+      this.initialized = true;
+    });
   }
 
-  public getProviders(): ProviderConfig[] {
-    return [...this.providers];
+  private checkStoredProviders(): void {
+    if (localStorage.getItem("reverselab_providers") !== this.storedProviders) {
+      throw new Error("其他窗口已更改提供商配置，请重新打开应用后再保存");
+    }
   }
 
-  public getActiveProviderId(): string {
-    return this.activeProviderId;
+  private async persist(providers: SavedProvider[]): Promise<void> {
+    const encoded = supportsProtectedSettings() && providers.some(p => p.apiKey)
+      ? await sealSettings("model", JSON.stringify(providers))
+      : JSON.stringify(providers.map(({ id, name, baseUrl, model, models }) => ({ id, name, baseUrl, model, models })));
+    this.checkStoredProviders();
+    localStorage.setItem("reverselab_providers", encoded);
+    this.storedProviders = encoded;
   }
+
+  private async commitProviders(next: SavedProvider[]): Promise<void> {
+    if (this.credentialIssue === "locked") throw new Error("请先恢复或清除无法读取的提供商配置");
+    await this.persist(next);
+    this.providers = next;
+    this.credentialIssue = null;
+  }
+
+  public getProviders(): ProviderConfig[] { return this.providers.map(({ models, ...provider }) => provider); }
+
+  public getActiveProviderId(): string { return this.activeProviderId; }
 
   public getActiveProvider(): ProviderConfig | undefined {
-    return this.providers.find((p) => p.id === this.activeProviderId) || this.providers[0];
+    return this.getProviders().find(p => p.id === this.activeProviderId);
   }
 
   public setActiveProviderId(id: string): void {
-    if (this.providers.some((p) => p.id === id)) {
-      this.activeProviderId = id;
-      if (localStorage.getItem("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
+    if (this.providers.some(p => p.id === id)) {
       localStorage.setItem("reverselab_active_provider_id", id);
-      localStorage.setItem("reverselab_model", this.getModel());
+      this.activeProviderId = id;
+      if (readPreference("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
     }
   }
 
-  public addProvider(provider: ProviderConfig, activate = true): void {
-    const exists = this.providers.findIndex((p) => p.id === provider.id);
-    if (exists >= 0) {
-      const previous = this.providers[exists];
-      const sameEndpoint = previous.baseUrl === provider.baseUrl && previous.apiKey === provider.apiKey;
-      this.providers[exists] = { ...provider, model: provider.model ?? previous.model, models: sameEndpoint ? previous.models : undefined };
-    } else {
-      this.providers.push({ ...provider, model: provider.model ?? (this.providers.length ? "" : this.defaultModel) });
-    }
-    this.saveProviders();
-    if (activate || !this.activeProviderId || provider.id === this.activeProviderId) this.setActiveProviderId(provider.id);
+  public addProvider(provider: ProviderConfig, activate = true): Promise<void> {
+    const entry = { ...provider };
+    return this.serialize(async () => {
+      const index = this.providers.findIndex(p => p.id === entry.id);
+      const next = [...this.providers];
+      const previous = next[index];
+      if (previous) {
+        const sameEndpoint = previous.baseUrl === entry.baseUrl && (previous.apiKey || "") === (entry.apiKey || "");
+        next[index] = { ...entry, model: entry.model ?? previous.model, models: sameEndpoint ? previous.models : undefined };
+      } else next.push({ ...entry, model: entry.model ?? (this.providers.length ? undefined : this.defaultModel || undefined) });
+      await this.commitProviders(next);
+      if (activate || !this.activeProviderId) this.setActiveProviderId(entry.id);
+    });
   }
 
-  public removeProvider(id: string): void {
-    this.providers = this.providers.filter((p) => p.id !== id);
-    if (localStorage.getItem("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
-    this.saveProviders();
-    if (this.activeProviderId === id) {
-      this.activeProviderId = this.providers[0]?.id || "";
-      localStorage.setItem("reverselab_active_provider_id", this.activeProviderId);
-      this.defaultModel = "";
-      localStorage.setItem("reverselab_model", this.getModel());
-    }
+  public removeProvider(id: string): Promise<void> {
+    return this.serialize(async () => {
+      await this.commitProviders(this.providers.filter(p => p.id !== id));
+      if (readPreference("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
+      if (this.activeProviderId === id) {
+        const next = this.providers[0];
+        if (next) this.setActiveProviderId(next.id);
+        else {
+          this.activeProviderId = "";
+          localStorage.setItem("reverselab_active_provider_id", "");
+        }
+      }
+    });
   }
 
-  public getApiKey(): string {
-    const active = this.getActiveProvider();
-    return active?.apiKey || "";
+  public getApiKey(): string { return this.getActiveProvider()?.apiKey || ""; }
+
+  private updateActiveProvider(fields: Partial<Pick<ProviderConfig, "apiKey" | "baseUrl">>): Promise<void> {
+    return this.serialize(async () => {
+      const active = this.getActiveProvider();
+      if (active) await this.commitProviders(this.providers.map(p => p.id === active.id ? { ...p, ...fields, models: undefined } : p));
+    });
   }
 
-  public setApiKey(key: string): void {
-    const active = this.getActiveProvider();
-    if (active) this.addProvider({ ...active, apiKey: key });
-  }
+  public setApiKey(key: string): Promise<void> { return this.updateActiveProvider({ apiKey: key }); }
 
   public getModel(providerId = this.activeProviderId): string {
-    if (!providerId) return this.defaultModel;
-    return this.providers.find(p => p.id === providerId)?.model || "";
+    return providerId ? this.providers.find(p => p.id === providerId)?.model || "" : this.defaultModel;
   }
 
-  public setModel(model: string): void {
-    const active = this.getActiveProvider();
-    if (active) {
-      active.model = model;
-      this.saveProviders();
-    } else {
+  public setModel(model: string): Promise<void> {
+    const id = this.activeProviderId;
+    if (!id) {
+      localStorage.setItem("reverselab_model", model);
       this.defaultModel = model;
+      return Promise.resolve();
     }
-    localStorage.setItem("reverselab_model", model);
+    return this.serialize(async () => {
+      if (!this.providers.some(p => p.id === id)) return;
+      await this.commitProviders(this.providers.map(p => p.id === id ? { ...p, model } : p));
+      localStorage.setItem("reverselab_model", model);
+    });
   }
 
   public getEvidenceFallbackProviderId(): string {
-    const id = localStorage.getItem("reverselab_evidence_fallback_provider");
+    const id = readPreference("reverselab_evidence_fallback_provider");
     return id && id !== this.activeProviderId && this.providers.some(p => p.id === id) ? id : "";
   }
 
@@ -189,14 +313,10 @@ export class LlmService {
   }
 
   public getBaseUrl(): string {
-    const active = this.getActiveProvider();
-    return active?.baseUrl || (import.meta.env.VITE_LLM_BASE_URL as string) || "";
+    return this.getActiveProvider()?.baseUrl || (import.meta.env.VITE_LLM_BASE_URL as string) || "";
   }
 
-  public setBaseUrl(url: string): void {
-    const active = this.getActiveProvider();
-    if (active) this.addProvider({ ...active, baseUrl: url });
-  }
+  public setBaseUrl(url: string): Promise<void> { return this.updateActiveProvider({ baseUrl: url }); }
 
   public getCachedModels(providerId = this.getActiveProviderId()): string[] {
     const provider = this.providers.find(item => item.id === providerId);
@@ -214,7 +334,7 @@ export class LlmService {
 
     const baseUrl = provider.baseUrl, apiKey = provider.apiKey;
     try {
-      const url = this.resolveUrl("/models", provider.baseUrl);
+      const url = resolveModelUrl(provider.baseUrl, "/models");
       const headers: Record<string, string> = {};
       const key = provider.apiKey || "";
       if (key) {
@@ -225,57 +345,59 @@ export class LlmService {
       if (res.ok) {
         const data = await res.json();
         const list: string[] = Array.isArray(data.data) ? [...new Set<string>(data.data.map((m: any) => m?.id).filter((id: unknown): id is string => typeof id === "string" && Boolean(id.trim())))] : [];
-        const current = this.providers.find(p => p.id === provider.id);
-        if (!current || current.baseUrl !== baseUrl || current.apiKey !== apiKey) return [];
-        current.models = list;
-        this.saveProviders();
-        return list;
+        let accepted = false;
+        await this.serialize(async () => {
+          const current = this.providers.find(p => p.id === provider.id);
+          if (!current || current.baseUrl !== baseUrl || current.apiKey !== apiKey) return;
+          await this.commitProviders(this.providers.map(p => p.id === provider.id ? { ...p, models: list } : p));
+          accepted = true;
+        });
+        return accepted ? list : [];
       }
+      void res.body?.cancel().catch(() => {});
     } catch {
       // live fetch error, return empty
     }
     return [];
   }
 
-  private resolveUrl(path: string, customBase?: string): string {
-    const base = (customBase || this.getBaseUrl()).replace(/\/+$/, "");
-    if (
-      import.meta.env.DEV && !usesNativeNetwork() &&
-      ["/api/llm", "https://tokenrhythm.studio", "https://tokenrhythm.studio/v1"].includes(base)
-    ) {
-      return `/api/llm/v1${path}`;
-    }
-    return `${base}${path}`;
-  }
-
-  public async checkHealth(providerId = this.activeProviderId): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  public async checkHealth(cancelSignal?: AbortSignal, providerId = this.activeProviderId): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
     const start = performance.now();
+    const active = this.providers.find(p => p.id === providerId);
+    const model = this.getModel(providerId);
+    const local = isLocalModelEndpoint(active?.baseUrl || "");
+    const deadline = AbortSignal.timeout(local ? 60_000 : 10_000);
+    const signal = cancelSignal ? AbortSignal.any([cancelSignal, deadline]) : deadline;
     try {
-      const provider = this.providers.find(p => p.id === providerId);
-      const model = this.getModel(providerId);
-      if (!provider?.baseUrl) throw new Error("请先配置 API 地址");
-      const url = this.resolveUrl(model ? "/chat/completions" : "/models", provider.baseUrl);
-      const headers: Record<string, string> = {};
-      if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
-      if (model) headers["Content-Type"] = "application/json";
+      signal.throwIfAborted();
+      if (!active?.baseUrl) throw new Error("请先配置 API 地址");
+      const url = resolveModelUrl(active.baseUrl, model ? "/chat/completions" : "/models");
       const res = await modelFetch(url, {
         method: model ? "POST" : "GET",
-        headers,
-        body: model ? JSON.stringify({ model, messages: [{ role: "user", content: "ping" }], max_tokens: 5 }) : undefined,
-        signal: AbortSignal.timeout(10000),
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...(active.apiKey ? { Authorization: `Bearer ${active.apiKey}` } : {}),
+        },
+        body: model ? JSON.stringify({
+          model,
+          messages: [{ role: "user", content: "ping" }],
+          max_tokens: 5,
+          stream: false,
+        }) : undefined,
+        signal,
       });
 
-      const latencyMs = Math.round(performance.now() - start);
-      if (!res.ok) {
-        const text = await res.text();
-        return { ok: false, latencyMs, error: `HTTP ${res.status}: ${text}` };
-      }
-      return { ok: true, latencyMs };
+      if (!res.ok) throw await modelResponseError(res);
+      await validateHealthResponse(res, signal, model);
+      return { ok: true, latencyMs: Math.round(performance.now() - start) };
     } catch (err: any) {
       return {
         ok: false,
         latencyMs: Math.round(performance.now() - start),
-        error: err.message || String(err),
+        error: cancelSignal?.aborted ? "已取消模型连接测试"
+          : deadline.aborted ? (local ? "本机模型在 60 秒内未完成连接测试。请确认服务已启动、模型已加载，然后重试。" : "模型连接测试超时（10 秒）。请检查 API 地址、网络和代理后重试。")
+          : err.message || String(err),
       };
     }
   }
@@ -293,12 +415,12 @@ export class LlmService {
     }
   ): Promise<CompletionResult> {
     const start = performance.now();
-    const explicitId = options?.providerId;
-    const active = explicitId !== undefined ? this.providers.find(p => p.id === explicitId) : options?.provider || this.getActiveProvider();
-    if (explicitId !== undefined && !active) throw new Error("选定的提供商不存在");
-    const model = explicitId !== undefined ? this.getModel(explicitId) : options?.model || this.getModel();
+    const explicitId = options?.providerId !== undefined;
+    const active = explicitId ? this.providers.find(p => p.id === options.providerId) : options?.provider || this.getActiveProvider();
+    if (explicitId && !active) throw new Error("提供商不存在");
+    const model = explicitId ? active?.model : options?.model || active?.model || this.getModel();
     if (!active?.baseUrl || !model) throw new Error("请先配置 API 地址和模型 ID");
-    const url = this.resolveUrl("/chat/completions", active?.baseUrl);
+    const url = resolveModelUrl(active.baseUrl, "/chat/completions");
     const key = active.apiKey || "";
 
     const controller = new AbortController();
@@ -341,7 +463,11 @@ export class LlmService {
         throw await modelResponseError(res);
       }
 
-      const data = await res.json();
+      const data = await res.json().catch((error: unknown) => {
+        if (error instanceof SyntaxError) throw new Error("模型返回的 JSON 格式无效");
+        throw error;
+      });
+      if (data?.error) throw modelProviderError(data.error);
       const choice = data.choices?.[0];
       const message = choice?.message || {};
 

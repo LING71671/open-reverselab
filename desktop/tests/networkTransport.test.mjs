@@ -9,11 +9,14 @@ import ts from "typescript";
 const temporary = await mkdtemp(path.join(tmpdir(), "reverselab-network-test-"));
 const transpile = source => ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 await writeFile(path.join(temporary, "proxyPool.mjs"), transpile(await readFile(new URL("../src/services/network/proxyPool.ts", import.meta.url), "utf8")));
+await writeFile(path.join(temporary, "protectedSettings.mjs"), transpile(await readFile(new URL("../src/services/settings/protectedSettings.ts", import.meta.url), "utf8"))
+  .replaceAll('"@tauri-apps/api/core"', JSON.stringify(import.meta.resolve("@tauri-apps/api/core"))));
 const source = transpile(await readFile(new URL("../src/services/network/networkService.ts", import.meta.url), "utf8"))
   .replaceAll('"./proxyPool"', '"./proxyPool.mjs"')
+  .replaceAll('"../settings/protectedSettings"', '"./protectedSettings.mjs"')
   .replaceAll('"@tauri-apps/api/core"', JSON.stringify(import.meta.resolve("@tauri-apps/api/core")));
 await writeFile(path.join(temporary, "networkService.mjs"), source);
-const { modelFetch, proxyPool, testProxy, redactProxyOutput } = await import(pathToFileURL(path.join(temporary, "networkService.mjs")).href);
+const { modelFetch, modelResponseError, proxyPool, testProxy, redactProxyOutput } = await import(pathToFileURL(path.join(temporary, "networkService.mjs")).href);
 after(async () => { await rm(temporary, { recursive: true, force: true }); });
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 afterEach(() => {
@@ -22,7 +25,7 @@ afterEach(() => {
 });
 
 function setup(t, invoke, mode = "failover") {
-  Object.defineProperty(globalThis, "window", { value: { location: { href: "http://localhost/" }, __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} } }, configurable: true });
+  Object.defineProperty(globalThis, "window", { value: { location: { href: "http://localhost/" }, navigator: { userAgent: "Windows" }, __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} } }, configurable: true });
   proxyPool.save({ nodes: ["first", "second"].map(id => ({ id, name: id, url: `http://${id}.invalid:8080`, username: "", password: "", enabled: true })), model: { mode, nodeId: "first" }, tools: { mode: "system", nodeId: "" } });
 }
 const headers = onEvent => { onEvent.onmessage({ kind: "started" }); onEvent.onmessage({ kind: "headers", status: 200, headers: {} }); };
@@ -147,4 +150,69 @@ test("configured credentials are redacted in raw and URL encoded process output"
   const route = { mode: "proxy", node: { username: "fixture@user", password: "fixture/p:word" } };
   const output = `${route.node.username} ${route.node.password} ${encodeURIComponent(route.node.username)} ${encodeURIComponent(route.node.password)}`;
   assert.equal(redactProxyOutput(output, route), "[redacted] [redacted] [redacted] [redacted]");
+});
+
+test("browser model requests stop on redirects before forwarding private input", async t => {
+  proxyPool.save({ nodes: [], model: { mode: "system", nodeId: "" }, tools: { mode: "system", nodeId: "" } });
+  const stub = t.mock.method(globalThis, "fetch", async (_request, init) => {
+    assert.equal(init.redirect, "manual");
+    return { type: "opaqueredirect", status: 0 };
+  });
+  await assert.rejects(modelFetch("https://model.example.test/", { method: "POST", body: "fixture" }), { code: "NETWORK_REDIRECT" });
+  assert.equal(stub.mock.callCount(), 1);
+});
+
+test("a blocked native redirect does not disable a working proxy", async t => {
+  let attempts = 0;
+  setup(t, async () => {
+    attempts++;
+    throw { code: "NETWORK_REDIRECT", message: "Redirect refused", retryable: false };
+  });
+  await assert.rejects(modelFetch("https://model.example.test/"), { code: "NETWORK_REDIRECT" });
+  assert.equal(attempts, 1);
+  assert.deepEqual(proxyPool.getSnapshot().health, {});
+});
+
+test("HTTP errors discard response text and release bodies with no declared end", async () => {
+  let cancelled = 0;
+  const body = () => new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode("PRIVATE_RESPONSE_FIXTURE".repeat(1000)));
+  }, cancel() { cancelled++; } });
+  for (const status of [401, 429, 503]) {
+    const error = await modelResponseError(new Response(body(), { status, statusText: "PRIVATE_STATUS_FIXTURE", headers: { "Retry-After": "30" } }));
+    assert.equal(error.message, `LLM HTTP ${status}`);
+    assert.equal(error.status, status);
+    assert.equal(error.retryAfterMs, 30000);
+  }
+  assert.equal(cancelled, 3);
+});
+
+test("a stalled 429 body cannot hold the connection check open", async () => {
+  let cancelled = false;
+  const body = new ReadableStream({ cancel() { cancelled = true; } });
+  const error = await modelResponseError(new Response(body, { status: 429, headers: { "Retry-After": "not a delay" } }));
+  assert.equal(error.message, "LLM HTTP 429");
+  assert.equal(error.retryAfterMs, undefined);
+  assert.equal(cancelled, true);
+});
+
+test("a quota response retains its local classification without provider details", async () => {
+  const error = await modelResponseError(new Response(JSON.stringify({ error: {
+    type: "insufficient_quota", message: "PRIVATE_RESPONSE_FIXTURE", code: "PRIVATE_ERROR_CODE",
+  } }), { status: 429 }));
+  assert.equal(error.status, 429);
+  assert.equal(error.code, "MODEL_QUOTA");
+  assert.equal(error.message, "LLM HTTP 429 (MODEL_QUOTA)");
+  assert.doesNotMatch(JSON.stringify(error), /PRIVATE_/);
+  const legacy = await modelResponseError(new Response("quota exceeded for PRIVATE_ACCOUNT_FIXTURE", { status: 429 }));
+  assert.equal(legacy.code, "MODEL_QUOTA");
+  assert.ok(!legacy.message.includes("PRIVATE_ACCOUNT_FIXTURE"));
+});
+
+test("invalid request headers report a configuration error without echoing credentials", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail("invalid request reached transport"));
+  await assert.rejects(modelFetch("https://model.example.test/", {
+    headers: { Authorization: "Bearer PRIVATE_HEADER_FIXTURE\ninvalid" },
+  }), error => error.code === "INPUT_INVALID" && !error.message.includes("PRIVATE_HEADER_FIXTURE"));
+  assert.equal(fetch.mock.callCount(), 0);
 });

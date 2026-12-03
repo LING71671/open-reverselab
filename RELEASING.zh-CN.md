@@ -40,7 +40,7 @@ NSIS 安装包与 `.sig` 位于 `desktop/src-tauri/target/release/bundle/nsis/`�
 python scripts/misc/package_desktop_release.py package --installer <NSIS-EXE> --notes <release-notes.md>
 ```
 
-打包器核对暂存 commit 与版本、源码和构建先后、安装包内的 `RELEASE.json` 及签名版本元数据。读取安装包资源需要 7-Zip。
+打包器通过 Cargo，用发布 commit 中的更新公钥验证安装包内容和签名版本，再用 7-Zip 核对包内的 `RELEASE.json` 及暂存的 commit 和版本。打包器检查源码和构建先后，备齐所有产物后才替换发布文件，最后替换更新清单。
 
 ## 发布资产
 

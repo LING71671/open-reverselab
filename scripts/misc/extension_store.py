@@ -83,7 +83,17 @@ def _atomic_json(path: Path, value: dict) -> None:
             handle.write(protocol.json_bytes(value))
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        # A Windows reader or file scanner can briefly deny replacement of
+        # the registry, even while this process holds the writer lock.
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in {5, 32, 33} or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -99,10 +109,8 @@ def _file_lock(path: Path):
     """Kernel locks release automatically if an installer exits or is cancelled."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
-        handle.seek(0, os.SEEK_END)
-        if not handle.tell():
-            handle.write(b"\0")
-            handle.flush()
+        # Windows byte-range locks can extend past EOF. Initializing a byte
+        # before taking the lock races another process opening a new store.
         deadline = time.monotonic() + 30
         while True:
             try:

@@ -91,6 +91,22 @@ test("browser preview does not pretend it reached the update service", async () 
   assert.equal(controller.getSnapshot().phase, "idle");
 });
 
+test("a new manual check retries failed installation detection and shares concurrent probes", async () => {
+  let probes = 0;
+  const { controller, calls } = setup({ adapter: { info: async () => {
+    if (++probes === 1) throw new Error("IPC not ready");
+    return { version: "2.0.0", mode: "installed" };
+  } } });
+  await controller.check();
+  assert.equal(controller.getSnapshot().error?.code, "UPDATE_UNSUPPORTED");
+  assert.equal(calls.check, 0);
+  await Promise.all([controller.check(), controller.check()]);
+  assert.equal(probes, 2);
+  assert.equal(calls.check, 1);
+  assert.equal(controller.getSnapshot().phase, "available");
+  assert.equal(controller.getSnapshot().error, undefined);
+});
+
 test("concurrent clicks share one operation and progress uses actual bytes", async () => {
   let finish!: () => void;
   const { controller, calls } = setup({ adapter: { download: async progress => { progress({ downloaded: 7 }); await new Promise<void>(resolve => { finish = resolve; }); } } });

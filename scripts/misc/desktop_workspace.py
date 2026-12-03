@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -15,20 +16,30 @@ from contextlib import contextmanager
 
 
 def data_root() -> Path:
-    return Path(os.environ.get("REVERSELAB_DATA_DIR", str(Path.home() / ".open-reverselab"))).resolve()
+    return Path(os.environ.get("REVERSELAB_DATA_DIR", str(Path.home() / ".open-reverselab"))).expanduser().absolute()
 
 
-def atomic_json(path: Path, value: object) -> None:
+def default_workspace_root() -> Path:
+    return Path(os.environ.get("REVERSELAB_WORKSPACE_DIR", str(data_root() / "workspaces" / "Default"))).expanduser().absolute()
+
+
+@contextmanager
+def atomic_text_writer(path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".write-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=True)
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def atomic_json(path: Path, value: object) -> None:
+    with atomic_text_writer(path) as stream:
+        json.dump(value, stream, ensure_ascii=True)
 
 
 @contextmanager
@@ -66,19 +77,30 @@ def lock(path: Path):
 
 def managed_path(root: Path, *parts: str) -> Path:
     managed = root / ".reverselab"
-    if managed.is_symlink() or (managed.exists() and managed.resolve() != managed):
-        raise ValueError("Workspace metadata cannot be a link")
     path = managed.joinpath(*parts)
-    if not path.resolve().is_relative_to(managed):
-        raise ValueError("Workspace path escapes managed directory")
+    if not path.is_relative_to(managed) or ".." in path.parts:
+        raise ValueError("Workspace path cannot contain links or escape the managed directory")
+    # Check each existing entry directly. Resolving a partially created path on
+    # Windows can misidentify a normal path during concurrent workspace creation.
+    current = root
+    for part in path.relative_to(root).parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        # The Windows name-surrogate bit includes junctions and volume mount points.
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) & 0x20000000:
+            raise ValueError("Workspace path cannot contain links or escape the managed directory")
     return path
 
 
 def metadata(root: Path) -> dict:
     value = json.loads(managed_path(root, "workspace.json").read_text(encoding="utf-8"))
-    if value.get("version") != 1 or not re.fullmatch(r"[a-f0-9]{32}", value.get("id", "")):
+    if (not isinstance(value, dict) or value.get("version") != 1
+            or not isinstance(value.get("id"), str) or not re.fullmatch(r"[a-f0-9]{32}", value["id"])):
         raise ValueError("Unsupported workspace format")
-    return {**value, "root": str(root)}
+    return {**value, "root": str(root), "isDefault": root == default_workspace_root().resolve()}
 
 
 def register(workspace: dict) -> None:
@@ -89,10 +111,12 @@ def register(workspace: dict) -> None:
 
 
 def open_workspace(root_value: str, create: bool = False, name: str = "") -> dict:
-    root = Path(root_value).expanduser().resolve()
+    location = Path(root_value).expanduser()
+    if create:
+        location.mkdir(parents=True, exist_ok=True)
+    root = location.resolve()
     marker = managed_path(root, "workspace.json")
     if create:
-        root.mkdir(parents=True, exist_ok=True)
         with lock(managed_path(root, "workspace.lock")):
             if not marker.exists():
                 atomic_json(marker, {"version": 1, "id": uuid.uuid4().hex, "name": name.strip() or root.name, "createdAt": int(time.time() * 1000)})
@@ -164,49 +188,105 @@ def dispatch(request: dict) -> object:
         items = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else []
         return items
     if action == "default":
-        root = os.environ.get("REVERSELAB_WORKSPACE_DIR", str(data_root() / "workspaces" / "Default"))
-        return open_workspace(root, create=True, name="默认工作区")
+        return open_workspace(str(default_workspace_root()), create=True, name="默认工作区")
     if action in ("open", "create"):
         return open_workspace(request["root"], create=action == "create", name=request.get("name", ""))
-    root = Path(request["root"]).resolve()
-    metadata(root)
+    if action == "legacy-report" and not request.get("root"):
+        default = open_workspace(str(default_workspace_root()), create=True, name="默认工作区")
+        root = Path(default["root"])
+    else:
+        root = Path(request["root"]).resolve()
+        metadata(root)
     if action == "samples":
-        return [json.loads(path.read_text(encoding="utf-8")) for path in managed_path(root, "samples").glob("*/sample.json") if not path.parent.name.startswith(".")]
+        samples = managed_path(root, "samples")
+        return [json.loads(managed_path(root, "samples", path.parent.name, "sample.json").read_text(encoding="utf-8"))
+                for path in samples.glob("*/sample.json") if not path.parent.name.startswith(".")]
     if action == "import":
         return import_sample(root, request["source"])
     if action == "load":
         snapshot = managed_path(root, "goals.json")
-        return json.loads(snapshot.read_text(encoding="utf-8")) if snapshot.exists() else None
+        if not snapshot.exists():
+            return None
+        value = json.loads(snapshot.read_text(encoding="utf-8"))
+        validate_snapshot(value)
+        return value
     if action == "save":
         snapshot = request["snapshot"]
-        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("sessions"), list) or not isinstance(snapshot.get("records"), dict):
-            raise ValueError("Invalid goal snapshot")
+        validate_snapshot(snapshot)
         with lock(managed_path(root, "goals.lock")):
             atomic_json(managed_path(root, "goals.json"), snapshot)
         return {"status": "saved"}
-    if action == "report":
+    if action in ("report", "legacy-report"):
         report = request["report"]
-        scope = identifier(report["goalId"])
-        route = identifier(f'{report.get("track", "blue")}-{int(report.get("attempt", 1))}')
-        reports = managed_path(root, "reports", scope, route)
-        exports = managed_path(root, "exports", scope, route)
-        reports.mkdir(parents=True, exist_ok=True)
-        exports.mkdir(parents=True, exist_ok=True)
-        report_path = reports / "analysis.md"
-        script_path = exports / "observation.py"
-        text = "# Goal Report\n\n" + str(report.get("summary", ""))
+        if not isinstance(report, dict):
+            raise ValueError("Invalid report")
+        script = report.get("script", "")
+        if not isinstance(script, str):
+            raise ValueError("Report script must be a string")
+        legacy = action == "legacy-report"
+        if legacy:
+            scope = "legacy"
+            directory = managed_path(root, "reports", scope)
+            directory.mkdir(parents=True, exist_ok=True)
+            route = Path(tempfile.mkdtemp(prefix="report-", dir=directory)).name
+        else:
+            scope = identifier(report["goalId"])
+            route = identifier(f'{report.get("track", "blue")}-{int(report.get("attempt", 1))}')
+        report_path = managed_path(root, "reports", scope, route, "analysis.md")
+        script_path = managed_path(root, "exports", scope, route, "observation.py")
+        verification = report.get("goalVerification")
+        status = verification.get("status") if isinstance(verification, dict) else None
+        verification_labels = {"verified": "Verified", "failed": "Failed", "in_progress": "Not verified"}
+        verdict = verification_labels.get(status if isinstance(status, str) else "", "No verification result recorded")
+        text = "# Goal Report\n\n## Goal verification\n\n" + verdict
         text += "\n\n## Target\n\n" + str(report.get("target", ""))
+        summary = str(report.get("summary", ""))
+        if summary:
+            text += "\n\n## " + ("Submitted summary" if legacy else "Agent output") + "\n\n"
+            text += "\n".join("> " + line for line in summary.splitlines())
+        if legacy:
+            labels = (("goalId", "Goal"), ("track", "Track"), ("attempt", "Attempt"), ("key", "Recovered Key"), ("flag", "Flag"))
+            fields = [f"- {label}: {report[field]}" for field, label in labels if report.get(field) is not None]
+            if fields:
+                text += "\n\n## Artifacts\n\n" + "\n".join(fields)
+            text += "\n\n## Script\n\n```python\n" + script + "\n```\n"
         text += "\n\n## Execution\n\n```json\n" + json.dumps(report.get("executionOutput"), ensure_ascii=False, indent=2) + "\n```\n"
-        text += "\n\n## Verification\n\n```json\n" + json.dumps(report.get("goalVerification"), ensure_ascii=False, indent=2) + "\n```\n"
-        report_path.write_text(text, encoding="utf-8")
-        script_path.write_text(report.get("script", ""), encoding="utf-8")
+        text += "\n\n## Verification details\n\n```json\n" + json.dumps(verification, ensure_ascii=False, indent=2) + "\n```\n"
+        with atomic_text_writer(report_path) as report_file, atomic_text_writer(script_path) as script_file:
+            report_file.write(text)
+            script_file.write(script)
         return {"status": "saved", "report_path": str(report_path), "script_path": str(script_path)}
     raise ValueError("Unknown workspace operation")
 
 
+def validate_snapshot(snapshot: object) -> None:
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("sessions"), list) or not isinstance(snapshot.get("records"), dict):
+        raise ValueError("Invalid goal snapshot")
+    def entries(value, expected, field):
+        if not isinstance(value, expected):
+            raise ValueError(f"Invalid goal snapshot: {field}")
+        items = value.values() if isinstance(value, dict) else value
+        if any(not isinstance(item, dict) for item in items):
+            raise ValueError(f"Invalid goal snapshot: {field}")
+        return items
+
+    entries(snapshot["sessions"], list, "sessions")
+    for record in entries(snapshot["records"], dict, "records"):
+        for name in ("steps", "logs", "samples", "healthEvents"):
+            if name in record:
+                entries(record[name], list, name)
+        entries(record.get("diagnostics", {}), dict, "diagnostics")
+        for message in entries(record.get("messages", []), list, "messages"):
+            entries(message.get("toolCalls", []), list, "toolCalls")
+            entries(message.get("diagnostics", {}), dict, "message diagnostics")
+        progress = record.get("progress")
+        if progress is not None and (not isinstance(progress, dict) or not isinstance(progress.get("tokensUsed"), (int, float))):
+            raise ValueError("Invalid goal snapshot: progress")
+
+
 if __name__ == "__main__":
     try:
-        print(json.dumps(dispatch(json.load(sys.stdin)), ensure_ascii=True))
+        print(json.dumps(dispatch(json.load(sys.stdin.buffer)), ensure_ascii=True))
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=True))
         sys.exit(1)

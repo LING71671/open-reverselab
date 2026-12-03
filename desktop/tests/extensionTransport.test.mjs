@@ -45,6 +45,11 @@ test("a new native workspace opens with no history and later restores saved goal
   const snapshot = { sessions: [{ id: "draft", title: "新任务" }], records: {} };
   await nativeBridge.workspace({ action: "save", root, snapshot });
   assert.deepEqual(await nativeBridge.workspace({ action: "load", root }), snapshot);
+  const report = { workspaceRoot: root, target: "sample.txt", summary: "fixture", script: "print(1)" };
+  const legacy = await nativeBridge.saveReport(report);
+  assert.equal(path.dirname(path.dirname(legacy.report_path)), path.join(root, ".reverselab", "reports", "legacy"));
+  const bound = await nativeBridge.saveReport({ ...report, goalId: "draft" });
+  assert.equal(bound.report_path, path.join(root, ".reverselab", "reports", "draft", "blue-1", "analysis.md"));
   assert.equal(http.mock.callCount(), 0);
 });
 
@@ -53,6 +58,28 @@ test("native workspace failures do not retry through HTTP", async t => {
   native(async () => { throw new Error("Workspace is busy"); });
   await assert.rejects(nativeBridge.workspace({ action: "open", root: "fixture" }), /Workspace is busy/);
   assert.equal(http.mock.callCount(), 0);
+});
+
+test("native close waits for sample imports and report writes and prevents new ones", async t => {
+  const releases = new Map();
+  native(async (_command, { request }) => {
+    if (request.action === "save") return { status: "saved" };
+    await new Promise(resolve => releases.set(request.action, resolve));
+    return { status: "saved" };
+  });
+  const active = ["import", "report"].map(action => nativeBridge.workspace({ action, root: "fixture" }));
+  nativeBridge.setWorkspaceClosing(true);
+  t.after(() => nativeBridge.setWorkspaceClosing(false));
+  let finished = false;
+  const drained = nativeBridge.waitForWorkspaceWrites().then(() => { finished = true; });
+  await assert.rejects(nativeBridge.workspace({ action: "import", root: "fixture" }), /关闭/);
+  assert.equal((await nativeBridge.workspace({ action: "save", root: "fixture" })).status, "saved");
+  releases.get("import")();
+  await active[0];
+  assert.equal(finished, false);
+  releases.get("report")();
+  await Promise.all([...active, drained]);
+  assert.equal(finished, true);
 });
 
 test("an absent native knowledge document is also a valid null result", async t => {

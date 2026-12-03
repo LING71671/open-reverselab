@@ -1,7 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { DiagnosticItem, GraphStep, HarnessView, HarnessMode, SecurityTrack, RunBudget } from "../../core";
+import type { GraphStep, HarnessView, HarnessMode, SecurityTrack, RunBudget } from "../../core";
 import { isSecurityTrack } from "../../core/contracts/track";
-import { diagnosticService } from "../../services/diagnostics/diagnosticService";
 import { flushWorkspaces, loadWorkspaceRuntime, type WorkspaceRuntime } from "../../services/goals/workspaceRuntime";
 import type { Workspace } from "../../core/contracts/workspace";
 import { nativeBridge } from "../../services/native/nativeBridge";
@@ -23,7 +22,6 @@ function useHarnessState(runtime: WorkspaceRuntime, openWorkspace: (workspace: W
   const [viewMode, setViewMode] = useState<HarnessView>("chat");
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [isToolMonitorOpen, setToolMonitorOpen] = useState(false);
-  const [diagnostics, setDiagnostics] = useState<DiagnosticItem[]>(diagnosticService.getCached());
   const currentSession = sessions.find(session => session.id === activeSessionId);
   const record = records[activeSessionId];
   const isRunning = currentSession?.status === "running" || currentSession?.status === "queued";
@@ -69,7 +67,7 @@ function useHarnessState(runtime: WorkspaceRuntime, openWorkspace: (workspace: W
     steps: record?.steps || [], logs: record?.logs || [], messages: record?.messages || [],
     activeDiagnostics: record?.diagnostics || {}, discoveredSamples: record?.samples || [],
     deliverables: record?.deliverables || null, progress: record?.progress, healthEvents: record?.healthEvents || [], persistenceError,
-    diagnostics, selectedStep, isRunning, activeRunCount, queuedCount, isToolMonitorOpen,
+    selectedStep, isRunning, activeRunCount, queuedCount, isToolMonitorOpen,
     executeHarness,
     steerGoal: (instruction: string) => goalManager.steer(activeSessionId, instruction),
     sendChatMessage: (content: string, target?: string) => executeHarness(target || currentSession?.target || "", content, "wish"),
@@ -77,7 +75,6 @@ function useHarnessState(runtime: WorkspaceRuntime, openWorkspace: (workspace: W
     clearLogs: () => goalManager.clearLogs(activeSessionId),
     stopHarness: () => goalManager.cancel(activeSessionId),
     cancelGoal: (id: string) => goalManager.cancel(id),
-    runDiagnostics: async () => setDiagnostics(await diagnosticService.runFullDiagnostics(currentSession?.target)),
     saveEvidenceReview: goalManager.saveEvidenceReview.bind(goalManager),
     newSession, selectSession,
     archiveSession: (id: string) => goalManager.archive(id),

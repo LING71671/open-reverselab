@@ -24,6 +24,7 @@
 | PROXY_UNAVAILABLE | model / tool | 没有可用的启用节点 | 检查节点或等待冷却结束 |
 | NETWORK_TIMEOUT | model / tool | 网络请求超时 | 检查连接后重试 |
 | NETWORK_FAILED | model / tool | 已开始的请求中断 | 检查结果后再决定是否重发 |
+| NETWORK_REDIRECT | model | 模型服务重定向被拒绝 | 在设置中填写最终端点地址 |
 | KB_UNAVAILABLE | kb | 知识库服务不可用 | 检查知识库配置 |
 | KB_DOC_MISSING | kb | 索引对应文档缺失 | 选择其他资料 |
 | TOOL_MISSING | tool | 执行依赖缺失 | 检查本机工具配置 |
@@ -43,6 +44,8 @@
 错误源可以抛出带明确 code 的 `HealthFault`。分类器优先采用显式 code，再处理 HTTP 状态与已知错误文本。代理和网络错误沿用调用所在的层。Goal 预算可选，存在预算错误码不代表默认设置了上限。
 
 ## 状态与结果
+
+对于模型 HTTP 错误、流内错误事件和普通响应中的错误对象，健康事件与 Goal 历史仅记录本地生成的说明、可用的数字状态和已识别的错误码。例如，HTTP 429 响应中的结构化错误码 `insufficient_quota` 对应 `MODEL_QUOTA`。
 
 | 状态 | 含义 |
 | --- | --- |

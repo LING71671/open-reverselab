@@ -8,6 +8,8 @@ mod updates;
 mod network;
 mod performance;
 mod extensions;
+mod process_tree;
+mod settings_crypto;
 
 static RESOURCE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -15,9 +17,6 @@ fn is_runtime_root(path: &Path) -> bool {
     path.join("scripts/misc/desktop_workspace.py").is_file()
         && (path.join("RELEASE.json").is_file() || path.join("AI-USAGE.md").is_file())
 }
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -68,16 +67,18 @@ fn greet(name: &str) -> String {
 
 #[tauri::command]
 async fn workspace_operation(request: Value) -> Result<Value, String> {
+    let permit = WORKSPACE_ACTIVITY.try_read().map_err(|_| "UPDATE_BUSY: Update installation is starting")?;
+    if EXITING.load(std::sync::atomic::Ordering::SeqCst) { return Err("Application is closing".into()); }
     let root = get_repo_root()?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
         use std::io::Write;
         use std::process::Stdio;
         let mut command = Command::new("python");
         command.arg(root.join("scripts/misc/desktop_workspace.py"))
-            .current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(target_os = "windows")]
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = command.spawn().map_err(|e| e.to_string())?;
+            .current_dir(root).env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (mut child, _tree) = process_tree::spawn(&mut command).map_err(|e| e.to_string())?;
         let input = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         child.stdin.take().ok_or("Workspace stdin unavailable")?.write_all(&input).map_err(|e| e.to_string())?;
         let output = child.wait_with_output().map_err(|e| e.to_string())?;
@@ -146,16 +147,15 @@ async fn triage_target(target: String, timeout_ms: Option<u64>, execution_id: Op
 }
 
 fn run_kb_command(args: &[&str]) -> Result<Value, String> {
+    use std::process::Stdio;
+    if EXITING.load(std::sync::atomic::Ordering::SeqCst) { return Err("Application is closing".into()); }
     let repo_root = get_repo_root()?;
     let script = repo_root.join("scripts").join("misc").join("desktop_kb.py");
     let mut command = Command::new("python");
-    command.arg(script).args(args).current_dir(&repo_root);
-
-    #[cfg(target_os = "windows")]
-    command.creation_flags(CREATE_NO_WINDOW);
-
-    let output = command
-        .output()
+    command.arg(script).args(args).current_dir(&repo_root)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (child, _tree) = process_tree::spawn(&mut command).map_err(|e| format!("Failed to start knowledge base: {e}"))?;
+    let output = child.wait_with_output()
         .map_err(|e| format!("Failed to read knowledge base: {}", e))?;
     let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
         format!(
@@ -199,6 +199,25 @@ async fn read_kb_doc(relative_path: String) -> Result<String, String> {
 }
 
 static EXECUTIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>> = std::sync::OnceLock::new();
+static WORKSPACE_ACTIVITY: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn cancel_executions_on_exit() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let executions = EXECUTIONS.get_or_init(Default::default);
+    {
+        let active = executions.lock().unwrap_or_else(|poison| poison.into_inner());
+        EXITING.store(true, Ordering::SeqCst);
+        for cancelled in active.values() { cancelled.store(true, Ordering::SeqCst); }
+    }
+    // Allow normal cancellation to reap children and clean temporary files while
+    // the runtime is alive. Never hold the registry lock while workers finish.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && (executions.lock().is_ok_and(|active| !active.is_empty()) || WORKSPACE_ACTIVITY.try_write().is_err()) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 #[tauri::command]
 fn cancel_python_execution(execution_id: String) -> Result<bool, String> {
@@ -217,6 +236,7 @@ async fn run_python_code(code: String, timeout_ms: Option<u64>, execution_id: Op
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let mut executions = EXECUTIONS.get_or_init(Default::default).lock().map_err(|e| e.to_string())?;
+        if EXITING.load(std::sync::atomic::Ordering::SeqCst) { return Err("Application is closing".into()); }
         if updates::INSTALLING.load(std::sync::atomic::Ordering::SeqCst) { return Err("UPDATE_BUSY: Update installation is starting".into()); }
         if executions.contains_key(&execution_id) { return Err("Execution is already running".into()); }
         executions.insert(execution_id.clone(), cancelled.clone());
@@ -228,47 +248,27 @@ async fn run_python_code(code: String, timeout_ms: Option<u64>, execution_id: Op
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) || timeout_ms == Some(0) {
             return Ok(json!({ "success": false, "stdout": "", "stderr": "Execution cancelled or time budget exhausted", "execution_time_ms": 0, "stopped": true }));
         }
-        let run_id = format!("reverselab-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-        let script_path = std::env::temp_dir().join(format!("{}.py", run_id));
-        let stdout_path = std::env::temp_dir().join(format!("{}.stdout", run_id));
-        let stderr_path = std::env::temp_dir().join(format!("{}.stderr", run_id));
-        let outcome = (|| -> Result<Value, String> {
+        {
+            use std::io::{Read, Seek, Write};
             let mut cmd = Command::new("python");
             let prelude = if let Some(route) = &route { network::configure_python(&mut cmd, route)? } else { String::new() };
             // Keep proxy credentials out of the temporary source file.
             let code = if prelude.is_empty() { code } else { format!("{}\nexec(compile({}, '<goal>', 'exec'))", prelude, serde_json::to_string(&code).map_err(|e| e.to_string())?) };
-            fs::write(&script_path, code).map_err(|e| e.to_string())?;
-            cmd.arg(&script_path).current_dir(repo_root)
+            let mut script = tempfile::Builder::new().prefix("reverselab-").suffix(".py").tempfile().map_err(|e| e.to_string())?;
+            script.write_all(code.as_bytes()).map_err(|e| e.to_string())?;
+            let mut stdout = tempfile::tempfile().map_err(|e| e.to_string())?;
+            let mut stderr = tempfile::tempfile().map_err(|e| e.to_string())?;
+            cmd.arg(script.path()).current_dir(repo_root)
                 .env("PYTHONIOENCODING", "utf-8")
-                .stdout(fs::File::create(&stdout_path).map_err(|e| e.to_string())?)
-                .stderr(fs::File::create(&stderr_path).map_err(|e| e.to_string())?);
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                cmd.process_group(0);
-            }
+                .stdout(stdout.try_clone().map_err(|e| e.to_string())?)
+                .stderr(stderr.try_clone().map_err(|e| e.to_string())?);
             let start = std::time::Instant::now();
-            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-            let mut stopped = false;
-            let status = loop {
-                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { break status; }
-                if cancelled.load(std::sync::atomic::Ordering::SeqCst) || execution_expired(timeout_ms, start.elapsed()) {
-                    stopped = true;
-                    #[cfg(target_os = "windows")]
-                    { let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).creation_flags(CREATE_NO_WINDOW).output(); }
-                    #[cfg(unix)]
-                    { let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).output(); }
-                    let _ = child.kill();
-                    break child.wait().map_err(|e| e.to_string())?;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            };
-            let read_output = |path: &Path| -> String {
-                use std::io::Read;
+            let (mut child, tree) = process_tree::spawn(&mut cmd).map_err(|e| e.to_string())?;
+            let (status, stopped) = process_tree::wait(&mut child, tree, &cancelled, timeout_ms, start).map_err(|e| e.to_string())?;
+            let read_output = |file: &mut fs::File| -> Result<String, String> {
                 let mut bytes = Vec::new();
-                if let Ok(mut file) = fs::File::open(path) { let _ = file.read_to_end(&mut bytes); }
+                file.rewind().map_err(|e| e.to_string())?;
+                file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
                 let mut text = String::from_utf8_lossy(&bytes).to_string();
                 if let Some(route) = &route {
                     for secret in [&route.username, &route.password].into_iter().flatten().filter(|secret| !secret.is_empty()) {
@@ -277,14 +277,12 @@ async fn run_python_code(code: String, timeout_ms: Option<u64>, execution_id: Op
                         if !encoded.is_empty() { text = text.replace(&encoded, "[redacted]"); }
                     }
                 }
-                text
+                Ok(text)
             };
-            let mut stderr = read_output(&stderr_path);
+            let mut stderr = read_output(&mut stderr)?;
             if stopped { stderr.push_str("\nExecution cancelled or time budget exhausted"); }
-            Ok(json!({"success": status.success() && !stopped, "exit_code": status.code(), "stdout": read_output(&stdout_path), "stderr": stderr, "execution_time_ms": start.elapsed().as_millis() as u64, "stopped": stopped}))
-        })();
-        for path in [&script_path, &stdout_path, &stderr_path] { let _ = fs::remove_file(path); }
-        outcome
+            Ok(json!({"success": status.success() && !stopped, "exit_code": status.code(), "stdout": read_output(&mut stdout)?, "stderr": stderr, "execution_time_ms": start.elapsed().as_millis() as u64, "stopped": stopped}))
+        }
     }).await.map_err(|e| e.to_string());
     if let Ok(mut executions) = EXECUTIONS.get_or_init(Default::default).lock() { executions.remove(&execution_id); }
     result?
@@ -300,6 +298,32 @@ mod execution_tests {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn channel() -> tauri::ipc::Channel<Value> { tauri::ipc::Channel::new(|_| Ok(())) }
+
+    #[tokio::test]
+    async fn workspace_round_trip_preserves_unicode_and_respects_the_installer() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("工作区-🧪");
+        let metadata = root.join(".reverselab");
+        fs::create_dir_all(&metadata).unwrap();
+        fs::write(metadata.join("workspace.json"), r#"{"version":1,"id":"00000000000000000000000000000000"}"#).unwrap();
+        let snapshot = json!({"sessions": [{"id": "one", "title": "中文与𠮷"}], "records": {}});
+        let save = json!({"action": "save", "root": root, "snapshot": snapshot});
+        let install_permit = WORKSPACE_ACTIVITY.try_write().unwrap();
+        assert!(workspace_operation(save.clone()).await.unwrap_err().contains("UPDATE_BUSY"));
+        assert!(!metadata.join("goals.json").exists());
+        drop(install_permit);
+        workspace_operation(save).await.unwrap();
+        assert_eq!(workspace_operation(json!({"action": "load", "root": root})).await.unwrap(), snapshot);
+        let saved = save_analysis_report(
+            "fixture.txt".into(), "fixture summary".into(), "print('fixture')".into(),
+            Some("fixture-key".into()), Some("fixture-flag".into()), None, None, None, None,
+            Some(root.to_str().unwrap().into()), None,
+        ).await.unwrap();
+        let report = Path::new(saved["report_path"].as_str().unwrap());
+        assert!(report.starts_with(metadata.join("reports/legacy")));
+        assert!(fs::read_to_string(report).unwrap().contains("fixture-flag"));
+        assert_eq!(fs::read_to_string(saved["script_path"].as_str().unwrap()).unwrap(), "print('fixture')");
+    }
 
     struct RunningFixture { id: String, path: PathBuf }
     impl Drop for RunningFixture {
@@ -337,28 +361,25 @@ mod execution_tests {
         assert_eq!(full["stdout"].as_str().unwrap().len(), 4 * 1024 * 1024 + 1);
     }
 
-    #[tokio::test]
-    async fn manual_stop_terminates_a_real_python_process_tree() {
-        let id = format!("execution-fixture-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
-        let fixture = RunningFixture { path: std::env::temp_dir().join(format!("{id}.json")), id: id.clone() };
-        let code = format!(
+    fn sleeping_tree(marker: &Path) -> String {
+        format!(
             "import json, os, subprocess, sys, time\nchild = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nwith open({}, 'w') as output: json.dump([os.getpid(), child.pid], output)\ntime.sleep(60)",
-            serde_json::to_string(&fixture.path.to_string_lossy()).unwrap(),
-        );
-        let running = tokio::spawn(run_python_code(code, None, Some(id.clone()), None, channel()));
+            serde_json::to_string(&marker.to_string_lossy()).unwrap(),
+        )
+    }
+
+    async fn tree_pids(marker: &Path) -> Vec<u32> {
         let started = Instant::now();
-        let pids: Vec<u32> = loop {
-            if let Ok(contents) = fs::read(&fixture.path) {
-                if let Ok(pids) = serde_json::from_slice(&contents) { break pids; }
+        loop {
+            if let Ok(contents) = fs::read(marker) {
+                if let Ok(pids) = serde_json::from_slice(&contents) { return pids; }
             }
             assert!(started.elapsed() < Duration::from_secs(10), "Python process tree did not start");
             tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        assert!(cancel_python_execution(id.clone()).unwrap());
-        let result = running.await.unwrap().unwrap();
-        assert_eq!(result["success"], false);
-        assert_eq!(result["stopped"], true);
-        assert!(!EXECUTIONS.get().unwrap().lock().unwrap().contains_key(&id));
+        }
+    }
+
+    async fn assert_tree_stopped(pids: &[u32]) {
         let stopped = Instant::now();
         let mut system = sysinfo::System::new();
         loop {
@@ -369,10 +390,69 @@ mod execution_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+
+    #[tokio::test]
+    async fn manual_stop_terminates_a_real_python_process_tree() {
+        let id = format!("execution-fixture-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+        let fixture = RunningFixture { path: std::env::temp_dir().join(format!("{id}.json")), id: id.clone() };
+        let running = tokio::spawn(run_python_code(sleeping_tree(&fixture.path), None, Some(id.clone()), None, channel()));
+        let pids = tree_pids(&fixture.path).await;
+        assert!(cancel_python_execution(id.clone()).unwrap());
+        let result = running.await.unwrap().unwrap();
+        assert_eq!(result["success"], false);
+        assert_eq!(result["stopped"], true);
+        assert!(!EXECUTIONS.get().unwrap().lock().unwrap().contains_key(&id));
+        assert_tree_stopped(&pids).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "launched in a separate process to exercise actual host shutdown"]
+    async fn closing_host_fixture() {
+        let Some(marker) = std::env::var_os("REVERSELAB_CLOSE_FIXTURE") else { return; };
+        let close_request = Path::new(&marker).with_file_name("close");
+        let running = tokio::spawn(run_python_code(sleeping_tree(Path::new(&marker)), None, None, None, channel()));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !close_request.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::task::spawn_blocking(cancel_executions_on_exit).await.unwrap();
+        assert_eq!(running.await.unwrap().unwrap()["stopped"], true);
+        assert!(run_python_code(String::new(), None, None, None, channel()).await.unwrap_err().contains("closing"));
+    }
+
+    #[tokio::test]
+    async fn exiting_host_reaps_its_python_descendants() {
+        use std::process::Stdio;
+        for forced in if cfg!(windows) { &[false, true][..] } else { &[false][..] } {
+            let directory = tempfile::tempdir().unwrap();
+            let marker = directory.path().join("started.json");
+            let mut host = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "execution_tests::closing_host_fixture", "--ignored"])
+                .env("REVERSELAB_CLOSE_FIXTURE", &marker).env("TMP", directory.path()).env("TEMP", directory.path())
+                .stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+            let pids = tree_pids(&marker).await;
+            if *forced { host.kill().unwrap(); }
+            else { fs::write(directory.path().join("close"), b"close").unwrap(); }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(status) = host.try_wait().unwrap() {
+                    if !forced { assert!(status.success()); }
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = host.kill();
+                    let _ = host.wait();
+                    panic!("host shutdown stalled");
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_tree_stopped(&pids).await;
+        }
+    }
 }
 
 #[tauri::command]
-fn save_analysis_report(
+async fn save_analysis_report(
     target: String,
     summary: String,
     script: String,
@@ -382,60 +462,17 @@ fn save_analysis_report(
     track: Option<String>,
     attempt: Option<u64>,
     execution_output: Option<Value>,
+    workspace_root: Option<String>,
+    goal_verification: Option<Value>,
 ) -> Result<Value, String> {
-    let repo_root = get_repo_root()?;
-    let safe_component = |value: &str| value.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(100).collect::<String>();
-    let scope = safe_component(goal_id.as_deref().unwrap_or("session"));
-    let track = safe_component(track.as_deref().unwrap_or("blue"));
-    let route = format!("{}-{}", track, attempt.unwrap_or(1));
-    let reports_dir = repo_root.join("reports").join(&scope).join(&route);
-    let exports_dir = repo_root.join("exports").join(&scope).join(&route);
-    let _ = fs::create_dir_all(&reports_dir);
-    let _ = fs::create_dir_all(&exports_dir);
-
-    let clean_name = Path::new(&target)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "target".to_string());
-
-    let clean_name = safe_component(&clean_name);
-    let report_filename = format!("{}_analysis.md", clean_name);
-    let script_filename = format!("{}_decrypt.py", clean_name);
-
-    let report_path = reports_dir.join(&report_filename);
-    let script_path = exports_dir.join(&script_filename);
-
-    let mut report_md = format!(
-        "# Analysis Report: {}\n\n## 1. Summary\n{}\n\n## 2. Key Artifacts\n- Target: {}\n- Recovered Key: {}\n- Flag: {}\n\n## 3. Script\n```python\n{}\n```\n",
-        target,
-        summary,
-        target,
-        key.as_deref().unwrap_or("None"),
-        flag.as_deref().unwrap_or("None"),
-        script
-    );
-
-    if let Some(output) = execution_output { report_md.push_str(&format!("\n## Execution Output\n```json\n{}\n```\n", output)); }
-    fs::write(&report_path, report_md).map_err(|e| format!("Failed to save report: {}", e))?;
-    fs::write(&script_path, &script).map_err(|e| format!("Failed to save script: {}", e))?;
-
-    let rel_report = report_path
-        .strip_prefix(&repo_root)
-        .unwrap_or(&report_path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let rel_script = script_path
-        .strip_prefix(&repo_root)
-        .unwrap_or(&script_path)
-        .to_string_lossy()
-        .replace('\\', "/");
-
-    Ok(json!({
-        "status": "saved",
-        "report_path": rel_report,
-        "script_path": rel_script
-    }))
+    workspace_operation(json!({
+        "action": "legacy-report", "root": workspace_root,
+        "report": {
+            "target": target, "summary": summary, "script": script, "key": key, "flag": flag,
+            "goalId": goal_id, "track": track, "attempt": attempt, "executionOutput": execution_output,
+            "goalVerification": goal_verification,
+        }
+    })).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -457,6 +494,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            settings_crypto::protect_settings,
+            settings_crypto::unprotect_settings,
             network::network_request,
             network::network_cancel,
             network::network_probe,
@@ -478,6 +517,9 @@ pub fn run() {
             cancel_python_execution,
             save_analysis_report
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            if matches!(event, tauri::RunEvent::Exit) { cancel_executions_on_exit(); }
+        });
 }

@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "2.0.0-beta3"
+version = "2.0.0-beta4"
 description = "ReverseLab desktop analysis workspace"
 authors = ["ReverseLab contributors"]
 edition = "2021"
@@ -31,8 +31,19 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["macros", "time", "sync"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_Security_Cryptography"] }
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
+base64 = "0.22"
+minisign-verify = "0.2"
 tauri = { version = "2", features = ["test"] }
 
 
