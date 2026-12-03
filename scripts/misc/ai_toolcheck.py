@@ -24,7 +24,7 @@ import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -295,11 +295,53 @@ def _kill_tree(proc: subprocess.Popen) -> str:
     return ""
 
 
+def _probe_output(sink: TextIO, required: str, rejected: str) -> tuple[str, str]:
+    """Match the entire merged stream while retaining only a bounded diagnostic tail."""
+    tail = overlap = ""
+    found = not required
+    forbidden = False
+    width = max(len(required), len(rejected))
+    sink.seek(0)
+    while chunk := sink.read(65536):
+        tail = (tail + chunk)[-65536:]
+        if width:
+            # Preserve a single space at chunk boundaries, including wrapped banners.
+            window = re.sub(r"\s+", " ", overlap + chunk)
+            found = found or required in window
+            forbidden = forbidden or bool(rejected and rejected in window)
+            overlap = window[-width:]
+    output = one_line(tail, limit=1500)
+    if not found:
+        return output, f"expected output missing: {required}"
+    if forbidden:
+        return output, f"rejected output found: {rejected}"
+    return output, ""
+
+
 def check_command(tool: dict[str, Any], probe: dict[str, Any]) -> dict[str, Any]:
     command = str(tool["command"])
     command_path = repo_path(command)
-    args = list(tool.get("args") or [])
-    timeout = int(probe.get("timeout_ms") or 10000) / 1000.0
+    args = probe.get("args", tool.get("args") or [])
+    codes = probe.get("expected_exit_codes", [0])
+
+    def invalid(field: str) -> dict[str, Any]:
+        return {"status": "FAIL", "detail": f"invalid safe_probe.{field}", "path": str(command_path)}
+
+    if not isinstance(args, list) or any(not isinstance(arg, str) or "\0" in arg for arg in args):
+        return invalid("args")
+    if not isinstance(codes, list) or not codes or any(type(code) is not int for code in codes):
+        return invalid("expected_exit_codes")
+    for field in ("output_contains", "output_not_contains"):
+        if not isinstance(probe.get(field, ""), str):
+            return invalid(field)
+    required = " ".join(probe.get("output_contains", "").split())
+    rejected = " ".join(probe.get("output_not_contains", "").split())
+    try:
+        timeout = int(probe.get("timeout_ms") or 10000) / 1000.0
+    except (ValueError, TypeError, OverflowError):
+        return invalid("timeout_ms")
+    if timeout <= 0:
+        return invalid("timeout_ms")
     allow_nonzero = bool(probe.get("allow_nonzero"))
     env = os.environ.copy()
     env["PATH"] = str(ROOT / "tools" / "bin") + os.pathsep + str(ROOT / "tools" / "ctf-website" / "bin") + os.pathsep + env.get("PATH", "")
@@ -327,7 +369,7 @@ def check_command(tool: dict[str, Any], probe: dict[str, Any]) -> dict[str, Any]
             )
         except FileNotFoundError as exc:
             return {"status": "MISSING", "detail": str(exc), "path": str(command_path)}
-        except PermissionError as exc:
+        except (OSError, ValueError) as exc:
             return {"status": "FAIL", "detail": str(exc), "path": str(command_path)}
         try:
             returncode = proc.wait(timeout=timeout)
@@ -345,28 +387,22 @@ def check_command(tool: dict[str, Any], probe: dict[str, Any]) -> dict[str, Any]
             if cleanup_error:
                 detail += f"; cleanup: {cleanup_error}"
             return {"status": "TIMEOUT", "detail": detail, "path": str(command_path)}
-        sink.seek(0)
-        tail = ""
-        while True:
-            chunk = sink.read(65536)
-            if not chunk:
-                break
-            tail = (tail + chunk)[-65536:]
-        output = one_line(tail, limit=1500)
-    if returncode != 0 and not allow_nonzero:
-        return {"status": "FAIL", "detail": f"exit={returncode} {output}", "path": str(command_path)}
-    if returncode != 0 and allow_nonzero:
+        output, mismatch = _probe_output(sink, required, rejected)
+    if mismatch:
+        return {"status": "FAIL", "detail": f"{mismatch}; exit={returncode} {output}", "path": str(command_path)}
+    if returncode not in codes and allow_nonzero and returncode != 0:
         return {
             "status": "FOUND_WITH_WARN",
             "detail": f"exit={returncode} (nonzero allowed) {output}",
             "path": str(command_path),
         }
-    return {"status": "FOUND", "detail": f"exit={returncode} {output}", "path": str(command_path)}
+    status = "FOUND" if returncode in codes else "FAIL"
+    return {"status": status, "detail": f"exit={returncode} {output}", "path": str(command_path)}
 
 
 def check_tool(tool: dict[str, Any]) -> dict[str, Any]:
     probe = tool.get("safe_probe") or {}
-    ptype = probe.get("type")
+    ptype = probe.get("type") if isinstance(probe, dict) else None
     if not _platform_allowed(tool):
         return {
             "id": tool.get("id"),
