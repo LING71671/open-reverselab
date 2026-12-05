@@ -1,23 +1,19 @@
-// Sync ../kb into site/kb before dev/build.
-// Windows junctions break Vite's module resolution for VitePress pages,
-// so we copy instead. Replace the generated tree to also reflect moves/deletions.
-import { existsSync, rmSync, cpSync } from 'node:fs'
+// Publish only the canonical validator's declared KB snapshot. No installs,
+// network access or package hooks: Python shares the desktop/MCP v1 contract.
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 
-const siteRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
-const kbLink = path.join(siteRoot, 'kb')
-const kbSource = path.resolve(siteRoot, '..', 'kb')
+const defaultSiteRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+const generator = path.resolve(defaultSiteRoot, '..', 'scripts', 'misc', 'gen_vitepress_sidebar.py')
 
-if (!existsSync(path.join(kbSource, 'reverselab.extension.json'))) {
-  throw new Error('Knowledge submodule is missing. Run git submodule update --init --recursive from the project root.')
+export function ensureKnowledge({ siteRoot = defaultSiteRoot, kbSource = path.resolve(siteRoot, '..', 'kb'), python = process.env.PYTHON || 'python' } = {}) {
+  const result = spawnSync(python, [generator, '--sync-kb', '--kb-source', kbSource, '--site-root', siteRoot], {
+    stdio: 'inherit',
+    windowsHide: true,
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error('Knowledge validation/publication failed; no unvalidated copy fallback is allowed')
 }
-if (path.relative(siteRoot, kbLink) !== 'kb' || kbLink === kbSource) throw new Error('Invalid generated KB directory')
-// rmSync unlinks a junction itself; it does not traverse its source directory.
-rmSync(kbLink, { recursive: true, force: true })
-cpSync(kbSource, kbLink, {
-  recursive: true,
-  force: true,
-  filter: (source) => !['.git', '.github', 'scripts', '__pycache__'].includes(path.basename(source)),
-})
-console.log(`synced kb/ -> ${kbLink}`)
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) ensureKnowledge()

@@ -5,38 +5,41 @@ from pathlib import Path
 
 import pytest
 
-from conftest import ROOT, load_script_module
+from conftest import load_script_module
 
 
 desktop_kb = load_script_module("scripts/misc/desktop_kb.py", "desktop_kb_test")
 
 
 @pytest.fixture(scope="module")
-def catalog():
-    return desktop_kb.build_legacy_catalog()
+def catalog(migrated_kb_root):
+    return desktop_kb.build_legacy_catalog(repo_root=migrated_kb_root)
 
 
-def test_catalog_includes_nested_jwt_and_unique_canonical_paths(catalog):
+def test_catalog_includes_nested_jwt_and_unique_canonical_paths(catalog, migrated_kb_root):
     paths = {item["path"] for item in catalog}
     assert "kb/red/ctf-website/techniques/02-auth/jwt/00-overview.md" in paths
     assert "kb/blue/ctf-website/techniques/02-auth/jwt/09-toolchain-operations-defense.md" in paths
+    assert {item["board"] for item in catalog} == {"general", "pe-reverse", "apk-reverse", "ctf-website"}
     assert len(paths) == len(catalog) == len({item["id"] for item in catalog})
     for item in catalog:
         assert ".." not in item["path"].split("/")
-        assert (ROOT / item["path"]).is_file()
+        assert (migrated_kb_root / item["path"]).is_file()
+        assert Path(item["path"]).name != "README.md"
         assert set(item["related_paths"]) <= paths
         assert item["path"] not in item["related_paths"]
     for board in desktop_kb.router.BOARDS:
-        for path in (p for folder in desktop_kb.router.layout.technique_dirs(board, ROOT) for p in folder.rglob("*.md")):
+        for path in (p for folder in desktop_kb.router.layout.technique_dirs(board, migrated_kb_root) for p in folder.rglob("*.md")):
             if path.name != "README.md":
-                assert path.relative_to(ROOT).as_posix() in paths
+                assert path.relative_to(migrated_kb_root).as_posix() in paths
 
 
-def test_catalog_uses_index_tracks_and_filters_shared_articles(catalog, monkeypatch):
+def test_catalog_uses_index_tracks_and_filters_shared_articles(catalog, migrated_kb_root, monkeypatch):
     monkeypatch.setenv("REVERSELAB_MODE", "blue")
-    assert desktop_kb.build_legacy_catalog() == catalog
+    assert desktop_kb.build_legacy_catalog(repo_root=migrated_kb_root) == catalog
+    assert {item["track"] for item in catalog} == {"red", "blue", "both"}
     for track in ("red", "blue"):
-        filtered = desktop_kb.build_legacy_catalog(track)
+        filtered = desktop_kb.build_legacy_catalog(track, repo_root=migrated_kb_root)
         assert filtered
         assert {item["path"] for item in filtered} == {
             item["path"] for item in catalog if item["track"] in (track, "both")
@@ -52,6 +55,11 @@ def test_catalog_uses_index_tracks_and_filters_shared_articles(catalog, monkeypa
     assert jwt["related_paths"] == [defense_path]
     assert by_path[defense_path]["track"] == "blue"
     assert by_path[defense_path]["related_paths"] == [jwt["path"]]
+    toolchain = "kb/red/ctf-website/techniques/02-auth/jwt/09-toolchain-operations.md"
+    toolchain_defense = "kb/blue/ctf-website/techniques/02-auth/jwt/09-toolchain-operations-defense.md"
+    assert by_path[toolchain]["related_paths"] == [toolchain_defense]
+    assert by_path[toolchain_defense]["related_paths"] == [toolchain]
+    assert by_path["kb/shared/general/techniques/evidence-notes.md"]["track"] == "both"
 
 
 def _write_board(root: Path, board: str, entries: list[dict], docs: dict[str, str]):
@@ -72,6 +80,10 @@ def test_cross_board_references_and_unclassified_docs(tmp_path):
     _write_board(tmp_path, "ctf-website", [
         {"id": "alias", "track": "both", "files": ["../../general/techniques/nested/sample.md"], "signals": ["alias"]},
     ], {})
+    assert desktop_kb.router.layout.index_path("general", tmp_path) == (
+        tmp_path / "kb/general/techniques/kb-index.json"
+    )
+    assert desktop_kb.read_document("kb/general/techniques/nested/sample.md", repo_root=tmp_path) == "# Sample"
     items = {item["path"]: item for item in desktop_kb.build_legacy_catalog(repo_root=tmp_path)}
     sample = items["kb/general/techniques/nested/sample.md"]
     assert sample["board"] == "general"
@@ -92,8 +104,10 @@ def test_document_reader_rejects_noncanonical_or_non_markdown_paths(path):
         desktop_kb.read_document(path)
 
 
-def test_document_reader_reads_existing_unicode_content():
-    content = desktop_kb.read_document("kb/red/ctf-website/techniques/02-auth/jwt/00-overview.md")
+def test_document_reader_reads_existing_unicode_content(migrated_kb_root):
+    content = desktop_kb.read_document(
+        "kb/red/ctf-website/techniques/02-auth/jwt/00-overview.md", repo_root=migrated_kb_root,
+    )
     assert "JWT 攻击全景" in content
 
 
@@ -115,12 +129,23 @@ def test_catalog_rejects_unknown_track():
         desktop_kb.build_legacy_catalog("invalid")
 
 
-def test_migration_keeps_legacy_reads_and_track_directories(catalog):
-    aliases = desktop_kb.router.layout.aliases(ROOT)
+def test_migration_keeps_legacy_reads_and_track_directories(catalog, migrated_kb_root):
+    aliases = desktop_kb.router.layout.aliases(migrated_kb_root)
     assert aliases
+    assert aliases["kb/ctf-website/techniques/02-auth/jwt/00-overview.md"] == (
+        "kb/red/ctf-website/techniques/02-auth/jwt/00-overview.md"
+    )
+    assert set(aliases.values()) == {item["path"] for item in catalog}
     for old, new in aliases.items():
-        assert (ROOT / new).is_file(), (old, new)
-        assert desktop_kb.read_document(old) == desktop_kb.read_document(new)
+        assert not (migrated_kb_root / old).exists(), old
+        assert (migrated_kb_root / new).is_file(), (old, new)
+        assert desktop_kb.read_document(old, repo_root=migrated_kb_root) == desktop_kb.read_document(
+            new, repo_root=migrated_kb_root,
+        )
+    for board in desktop_kb.router.BOARDS:
+        assert desktop_kb.router.layout.index_path(board, migrated_kb_root) == (
+            migrated_kb_root / "kb" / "catalog" / f"{board}.json"
+        )
     for item in catalog:
         layer = "shared" if item["track"] == "both" else item["track"]
         assert item["path"].startswith(f"kb/{layer}/{item['board']}/techniques/")

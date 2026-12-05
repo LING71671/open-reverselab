@@ -33,9 +33,9 @@
 
 | 记录 | 字段 |
 | --- | --- |
-| 文档 | `id`、`title`、`path`（清单中的 Markdown 文件）、`track`、`domain`；可选 `locale`、`aliases`、`provenance` |
+| 文档 | `id`、`title`、`path`（清单中的 Markdown 文件）、`track`、`domain`；可选 `locale`、`aliases`、`provenance`、`validation` |
 | 方法 | `id`、`title`、`document`（文档 ID）、`track`、`domain`、`signals`（字符串）、`requiresEvidence`（证据键）、`produces`（预期证据键）、`toolRequirements`（能力名）；可选 `when`、`provenance`、`validation` |
-| 网络 | `id`、`title`、`track`、`entrypoints`（方法 ID）、`nodes`（方法 ID）、`relations` |
+| 网络 | `id`、`title`、`track`、`entrypoints`（方法 ID）、`nodes`（方法 ID）、`relations`；可选 `provenance`、`validation` |
 | 绑定 | `method`（方法 ID）、`capability`、`server`（连接/预设引用）、`tool`、`inputMapping`，可选 `outputMapping`；映射为声明式数据，不执行表达式 |
 
 方法可以引用依赖包中的文档，网络节点可以引用依赖包中的方法。外部引用通过显式依赖来源解析，不根据包名猜全局来源。激活时检查外部关系，作者工具只核对是否声明对应依赖。
@@ -51,9 +51,28 @@
 | `verifies` | 起点方法检查终点关联的声明或结果 |
 | `conflicts` | 两方法或其结果在记录条件下不能共同支持同一声明 |
 
-可选 `when` 为 `{"all": [condition]}`、`{"any": [condition]}`、`{"not": condition}` 或 `{"evidence": "key", "state": "observed|absent|unobservable"}`。未知与已记录不存在不同；空 `all` 为真，空 `any` 为假。`not` 保留未知；`all`/`any` 遇到决定性的假/真可确定结果，否则传播未知。草案工具不求值这些条件。
+可选 `when` 为 `{"all": [condition]}`、`{"any": [condition]}`、`{"not": condition}` 或 `{"evidence": "key", "state": "observed|absent|unobservable"}`。未知与已记录不存在不同；未验证、冲突或无法识别的证据状态保持未知，不能据此满足否定条件。空 `all` 为真，空 `any` 为假。`not` 保留未知；`all`/`any` 遇到决定性的假/真可确定结果，否则传播未知。`evaluate_condition(condition, evidence)` 返回 `True`、`False` 或 `None`。条件与关系顺序是数据，不代表桌面运行时会自动调度所有声明的知识网络。
 
-`provenance` 记录来源和版本；`validation` 记录实际测过什么、使用何种环境。`produces` 仅表示预期证据。实际观察写入工作区，关联方法/包 ID、调用和证据引用，不在复用包中把预期结果写成实际发现。
+文档、方法和网络均可携带可选的、由作者声明的知识库元数据。新编写的元数据使用以下形状：
+
+- `provenance`：对象数组，每项必须有 `source`（非空字符串），可选 `locator`（非空字符串，例如章节或版本）和 `digest`（SHA256，恰好 64 个十六进制字符，大小写均可）。作者引用使用此字段，不与 store 管理的已安装包来源 `source` 字段混用。
+- `validation`：对象，必须有 `status`（`unverified`、`validated` 或 `rejected`），可选 `evidence`（非空字符串数组，描述或引用作者的检查）。字符串必须包含非空白字符。`provenance` 和 `evidence` 可以为空数组，但空数组不构成证据声明。
+
+为保持向后兼容，已经发布的官方 v1 包所携带的迁移元数据也可直接接受，无需转换：
+
+- 旧版 `provenance` 为对象，必须有 `kind` 和 `source`：`kind: "legacy-document"` 要求来源字符串包含非空白字符；`kind: "document-network"` 还允许精确的 `source: ""`，与已发布的官方包一致。其他 kind、缺失 source 或纯空白 source 均被拒绝。空来源例外不适用于新版数组条目。网络的 `semantics` 等可选字段保留原样。
+- 不含 `status` 的旧版 `validation` 必须同时有字符串类型的 `prerequisites` 和 `toolMappings`（已发布的值为 `"unspecified"` 和 `"documented-in-source"`）。一旦提供 `status`，即使同时有旧版字段，也必须符合新版枚举，不能用旧版形状绕过无效 status。任何形状中提供的 `evidence` 仍必须为非空、非纯空白字符串组成的数组。
+
+已有 v1 包可以省略这两个字段，无需迁移或增加必需特性。格式错误（包括 `{}` 和 `null`）会被拒绝，不会被静默忽略或填入默认值。不会根据旧版元数据推断状态或提升信任。未知可选字段（包括嵌套扩展元数据）在安装、图谱访问和导出时保留原样。安装和整包导出保留原始内容字节；派生子网导出会改写标识和引用字段，但这些元数据保持不变。例如，新编写的元数据可以使用：
+
+```json
+{
+  "provenance": [{"source": "合成完整性笔记", "locator": "修订版 1，第 2 节"}],
+  "validation": {"status": "unverified", "evidence": []}
+}
+```
+
+这些字段仅为作者声明，不是可执行证据、发布者认证或运行时授权。结构校验不会获取来源、核实声明的摘要或证明检查成功；即使 `status: "validated"` 也不能满足运行时 `when` 条件或授权执行。`produces` 仅表示预期证据。实际观察写入工作区，关联方法/包 ID、调用和证据引用，不在复用包中把预期结果写成实际发现。
 
 知识反馈环允许存在，规划器必须将所选方法解析成当轮无环执行图；JSON 中的关系排列不代表执行顺序。子网导出包含所需本地实体与文档，使用派生包 ID 并记录 `origin` 引用；必需外部依赖锁随导出保存，不能再分发的依赖保留引用。
 

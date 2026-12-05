@@ -40,8 +40,13 @@ from reverselab_mcp.tools import kb  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _clean_track_state(monkeypatch):
+def _clean_track_state(monkeypatch, tmp_path, migrated_kb_root):
     monkeypatch.delenv("REVERSELAB_MODE", raising=False)
+    monkeypatch.setenv("REVERSELAB_EXTENSIONS_DIR", str(tmp_path / "empty-extensions"))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts" / "misc"))
+    monkeypatch.setattr(kb, "REVERSE_ROOT", migrated_kb_root)
+    for board in kb.KB_ROOTS:
+        monkeypatch.setitem(kb.KB_ROOTS, board, migrated_kb_root / "kb" / board / "techniques")
     track_mod.reset_track()
     yield
     track_mod.reset_track()

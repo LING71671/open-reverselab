@@ -40,7 +40,8 @@ export function loadWorkspaceRuntime(workspace: Workspace): Promise<WorkspaceRun
         }
       } finally { writing = undefined; }
     };
-    const manager = new GoalManager((goal, callbacks, signal) => runOpenSourceAgent(goal.target, goal.objective, goal.history || [], callbacks, signal, goal.track, goal.budget, goal.id, workspace.root, goal.revision, goal.knowledgePins, goal.executionCheckpoint), {
+    const manager = new GoalManager((goal, callbacks, signal) => runOpenSourceAgent(goal.target, goal.objective, goal.history || [], callbacks, signal, goal.track, goal.budget, goal.id, workspace.root, goal.revision, goal.knowledgePins, goal.executionCheckpoint, goal.modelResume, goal.resumeBinding), {
+      serializesWrites: true,
       getItem: key => {
         if (saved && key === "reverselab_goals_v2") return persisted;
         if (!saved && workspace.isDefault) { try { return localStorage.getItem(key); } catch { return null; } }
@@ -52,8 +53,11 @@ export function loadWorkspaceRuntime(workspace: Workspace): Promise<WorkspaceRun
         return writing;
       },
       removeItem: () => {},
-    });
-    const runtime = { workspace, manager, waitForWrites: () => writing ?? Promise.resolve() };
+    }, undefined, workspace.root);
+    const runtime = { workspace, manager, waitForWrites: async () => {
+      await manager.waitForWrites();
+      await writing;
+    } };
     if (closing) manager.setClosing(true);
     manager.subscribeHealth(reportHealth);
     runtimes.set(key, runtime);

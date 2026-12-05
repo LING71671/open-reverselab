@@ -8,6 +8,8 @@ import { classifyFailure } from "../../services/health/healthMonitor";
 import { structuredPlanCandidates } from "./structuredPlans";
 import { ModelRetryYielded, recoverModelRequest } from "./modelRecovery";
 import { trackPolicies } from "../tracks";
+import { normalizeEvidence } from "./modelResume";
+import { currentKnowledgeEvidence } from "./knowledgeRuntime";
 
 export function parseAcceptancePlan(content: string, ctx: PipelineContext): AcceptancePlan | undefined {
   // Providers may omit the custom fence or label it as JSON. The schema and
@@ -36,7 +38,8 @@ export async function verifyGoalWithModel(
   const plan: AcceptancePlan | undefined = ctx.state.acceptancePlan;
   if (!plan || !result.success || !result.stdout.trim()) return initial;
   if (ctx.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-  const sources: Record<string, string> = ctx.state.executionEvidence ?? { "execution.stdout": result.stdout };
+  const sources = normalizeEvidence(ctx.state.executionEvidence ?? { "execution.stdout": result.stdout });
+  ctx.state.modelFailureCursor = undefined;
   const perSourceLimit = Math.floor(16000 / Math.max(1, Object.keys(sources).length));
   const evidence = Object.fromEntries(Object.entries(sources).map(([ref, text]) => [ref, text.slice(0, perSourceLimit)]));
   const messages = [
@@ -47,20 +50,23 @@ export async function verifyGoalWithModel(
       plan.scope === "red" || plan.scope === "blue"
         ? `这是 both 的 ${plan.scope} 分支核验。检查原目标中与本分支职责「${trackPolicies[plan.scope].objective}」相关的全部要求，禁止降低该部分要求。另一分支的独立职责由对方核验，整体目标随后另行核验；不能仅因对方职责尚未完成而拒绝本分支。`
         : "逐项检查验收条件和输出是否覆盖完整原始目标；分支完成不代表整体完成。覆盖不全、证据不充分或目标不一致则 continue。",
-      "只能引用给定输出中逐字存在的证据，禁止编造。",
+      "只能引用给定输出中逐字存在的证据，禁止编造。unverified、unobservable 和 conflicted 不代表验收通过；缓存记录是历史证据，不是新执行。blue 必须分别核对预防、检测、遏制、恢复中目标要求的部分，并保留残余差距。",
       "evidenceRef 必须精确对应 evidence 的键（如 actions.read.stdout）；evidenceQuote 引用该值解码后的原文，不引用外层 JSON 的转义表示。",
       "返回严格 JSON：{\"status\":\"verified|continue\",\"reason\":\"依据\",\"nextHypothesis\":\"下一项不同观察\",\"checks\":[{\"id\":\"C1\",\"passed\":true,\"observed\":\"实际观察\",\"evidenceRef\":\"execution.stdout\",\"evidenceQuote\":\"来自该输出的原文\"}]}。",
       "若任一条件未满足、未覆盖核验范围内的原始要求、运行错误、或需要超出已给证据的推断，status 必须 continue。不要要求用户执行常规下一步。",
     ].join("\n") },
     { role: "user" as const, content: JSON.stringify({ target: ctx.target, objective: ctx.prompt, track: ctx.track, plan,
-      ...(ctx.state.verificationProgram ? { program: ctx.state.verificationProgram } : { script }), evidence, stderr: result.stderr.slice(0, 2000), triage: ctx.triage }) },
+      ...(ctx.state.verificationProgram ? { program: ctx.state.verificationProgram } : { script }), evidence,
+      knowledgeEvidence: Object.fromEntries(Object.entries(ctx.state.verificationKnowledgeEvidence || currentKnowledgeEvidence(ctx)).map(([name, item]: [string, any]) => [name,
+        { state: item.state, value: item.value, sources: item.claims.map(({ source, nodeId, outputRef, attempt, track, targetVersion }: any) => ({ source, nodeId, outputRef, attempt, track, targetVersion })) }])),
+      stderr: result.stderr.slice(0, 2000), triage: ctx.triage }) },
   ];
   const inputEstimate = estimateMessageTokens(messages);
   const toolId = `verify-${ctx.track}-${ctx.budget.attempts}-${Date.now()}`;
   callbacks.onToolCall?.({ id: toolId, tool: "goal_verifier", title: `${ctx.track} · Goal verification`, status: "running" });
   let response;
   try {
-    response = await recoverModelRequest(ctx, callbacks, async signal => {
+    response = await recoverModelRequest(ctx, callbacks, async (signal, target) => {
       if (ctx.state.refreshTokenBudget) ctx.budget.maxTokens = ctx.state.refreshTokenBudget();
       const remaining = Math.floor(ctx.budget.maxTokens - ctx.budget.tokensUsed);
       if (remaining <= inputEstimate + 64) {
@@ -76,8 +82,8 @@ export async function verifyGoalWithModel(
         temperature: 0,
         timeoutMs: Number.isFinite(ctx.budget.monotonicDeadline) ? Math.max(1, ctx.budget.monotonicDeadline - performance.now()) : undefined,
         signal,
-        provider: ctx.state.modelSnapshot?.provider,
-        model: ctx.state.modelSnapshot?.model,
+        provider: target?.provider ?? ctx.state.modelSnapshot?.provider,
+        model: target?.model ?? ctx.state.modelSnapshot?.model,
       });
       const actualUsage = result.usage?.totalTokens;
       ctx.budget.tokensUsed = previousTokens + (actualUsage && actualUsage > 0 ? actualUsage : inputEstimate + Math.ceil(new TextEncoder().encode(result.content).length / 3));
@@ -93,6 +99,7 @@ export async function verifyGoalWithModel(
     if (error instanceof ModelRetryYielded) throw error;
     ctx.state.globalBlocker = !ctx.signal?.aborted;
     const failure = classifyFailure(error, "model");
+    if (!ctx.signal?.aborted && !ctx.state.tokenBudgetExhausted && !["USER_CANCELLED", "BUDGET_TIME", "BUDGET_TOKENS"].includes(failure.code)) ctx.state.modelFailureCursor = "verification";
     throw new HealthFault(failure.code, failure.detail);
   }
   let verdict: any;

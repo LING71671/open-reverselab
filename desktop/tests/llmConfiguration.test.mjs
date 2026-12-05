@@ -154,6 +154,9 @@ test("unavailable local storage allows startup with environment defaults", async
   const { llmService } = await load(t, { VITE_LLM_BASE_URL: "https://fixture.test/v1", VITE_LLM_MODEL: "local" }, [], { denyStorage: true });
   assert.equal(llmService.getBaseUrl(), "https://fixture.test/v1");
   assert.equal(llmService.getModel(), "local");
+  assert.equal(llmService.getEvidenceFallbackProviderId(), "");
+  assert.equal(llmService.getExecutionFallbackProviderId(), "");
+  assert.equal(llmService.getExecutionFallback(), undefined);
 });
 
 test("unconfigured installs do not invent a model or send a request", async t => {
@@ -297,3 +300,88 @@ test("evidence fallback requires a saved, explicitly selected alternative and us
   await assert.rejects(restored.complete(messages, { providerId: "" }), /不存在/);
   assert.equal(requests.length, 1);
 });
+
+test("failed activation or removal preserves the active provider and both fallback selections", async t => {
+  const { llmService, values, faults } = await load(t, {}, [], { windows: true });
+  const first = { ...fixtureProvider, id: "first", model: "first-model" };
+  const second = { id: "second", name: "Second", baseUrl: "https://second.example.test/v1", model: "second-model", apiKey: "fixture-second" };
+  await llmService.addProvider(first);
+  await llmService.addProvider(second, false);
+  llmService.setEvidenceFallbackProviderId(second.id);
+  llmService.setExecutionFallbackProviderId(second.id);
+  const snapshot = () => ({
+    providers: llmService.getProviders(),
+    active: llmService.getActiveProviderId(),
+    evidence: llmService.getEvidenceFallbackProviderId(),
+    execution: llmService.getExecutionFallback(),
+    preferences: [...values],
+  });
+  const before = snapshot();
+  faults.write = true;
+  assert.throws(() => llmService.setActiveProviderId(second.id), /Storage disabled/);
+  assert.throws(() => llmService.setExecutionFallbackProviderId(""), /Storage disabled/);
+  assert.deepEqual(snapshot(), before);
+  faults.write = false;
+  for (const fault of ["seal", "write"]) {
+    faults[fault] = true;
+    for (const id of [first.id, second.id]) {
+      await assert.rejects(llmService.removeProvider(id));
+      assert.deepEqual(snapshot(), before, `failed ${fault} must not change ${id} or its selections`);
+    }
+    faults[fault] = false;
+  }
+  await llmService.removeProvider(first.id);
+  assert.equal(llmService.getActiveProviderId(), second.id);
+  assert.equal(llmService.getApiKey(), second.apiKey);
+  assert.equal(llmService.getModel(), second.model);
+  assert.equal(llmService.getEvidenceFallbackProviderId(), "");
+  assert.equal(llmService.getExecutionFallbackProviderId(), "");
+  assert.equal(values.get("reverselab_evidence_fallback_provider"), "");
+  assert.equal(values.get("reverselab_execution_fallback_provider"), "");
+});
+
+for (const windows of [false, true]) {
+  test(`execution fallback keeps provider credentials ${windows ? "protected across restarts" : "in the browser session only"} and clears on activation or removal`, async t => {
+    const { llmService, LlmService, values, requests } = await load(t, {}, [], { windows });
+    const first = { id: "first", name: "First", baseUrl: "https://first.example.test/v1", model: "first-model", apiKey: "fixture-first" };
+    const second = { id: "second", name: "Second", baseUrl: "https://second.example.test/v1", model: "", apiKey: "fixture-second" };
+    await llmService.addProvider(first);
+    await llmService.addProvider(second, false);
+    assert.equal(llmService.getExecutionFallbackProviderId(), "");
+    assert.equal(llmService.getExecutionFallback(), undefined);
+    assert.throws(() => llmService.setExecutionFallbackProviderId(first.id));
+    assert.throws(() => llmService.setExecutionFallbackProviderId("missing"));
+    llmService.setExecutionFallbackProviderId(second.id);
+    assert.equal(llmService.getExecutionFallbackProviderId(), second.id);
+    assert.equal(llmService.getExecutionFallback(), undefined, "backup without model is not dispatched");
+    await llmService.addProvider({ ...second, model: "second-model" }, false);
+    assert.equal(llmService.getApiKey(), first.apiKey);
+    assert.equal(llmService.getExecutionFallback().provider.apiKey, second.apiKey);
+    assert.ok(!values.get(pref).includes(first.apiKey));
+    assert.ok(!values.get(pref).includes(second.apiKey));
+    if (windows) assert.equal(JSON.parse(values.get(pref)).format, "reverselab.dpapi.v1");
+
+    const restored = new LlmService();
+    await restored.initializeCredentials();
+    assert.equal(restored.getActiveProviderId(), first.id);
+    assert.equal(restored.getApiKey(), windows ? first.apiKey : "");
+    assert.equal(restored.getExecutionFallbackProviderId(), second.id);
+    assert.deepEqual(restored.getExecutionFallback(), {
+      model: "second-model",
+      provider: { id: second.id, name: second.name, baseUrl: second.baseUrl, apiKey: windows ? second.apiKey : "" },
+    });
+    await restored.complete([{ role: "user", content: "fixture" }], restored.getExecutionFallback());
+    assert.equal(requests.at(-1).url, second.baseUrl + "/chat/completions");
+    assert.equal(requests.at(-1).headers.Authorization, `Bearer ${windows ? second.apiKey : ""}`);
+    assert.equal(JSON.parse(requests.at(-1).body).model, "second-model");
+    restored.setActiveProviderId(second.id);
+    assert.equal(restored.getExecutionFallbackProviderId(), "");
+    restored.setActiveProviderId(first.id);
+    assert.equal(restored.getExecutionFallbackProviderId(), "");
+    restored.setExecutionFallbackProviderId(second.id);
+    await restored.removeProvider(second.id);
+    assert.equal(restored.getExecutionFallbackProviderId(), "");
+    assert.equal(restored.getExecutionFallback(), undefined);
+    assert.equal(values.get("reverselab_execution_fallback_provider"), "");
+  });
+}

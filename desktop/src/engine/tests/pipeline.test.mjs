@@ -43,6 +43,7 @@ const { ForensicsDeliverablesStage } = await load("engine/pipeline/stages/Forens
 const { KbRoutingStage } = await load("engine/pipeline/stages/KbRoutingStage.ts");
 const { TargetDiscoveryStage } = await load("engine/pipeline/stages/TargetDiscoveryStage.ts");
 const { parseActionPlan, executeActionPlan } = await load("engine/pipeline/actionPlan.ts");
+const { currentKnowledgeEvidence, knowledgeMethodState } = await load("engine/pipeline/knowledgeRuntime.ts");
 const { runBothTracks } = await load("engine/tracks/both.ts");
 const { verifyBothGoal } = await load("engine/tracks/verifyBothGoal.ts");
 const { StaticTriageStage } = await load("engine/pipeline/stages/StaticTriageStage.ts");
@@ -50,6 +51,8 @@ const { LlmStreamStage } = await load("engine/pipeline/stages/LlmStreamStage.ts"
 const { HealthFault } = await load("core/contracts/health.ts");
 const { presentAgentContent } = await load("views/chat/agentContent.ts");
 const { buildAnalysisMessages, estimateMessageTokens, refreshMcpTools, relevantKnowledgeGraph } = await load("engine/pipeline/analysisPrompt.ts");
+const { GoalManager } = await load("services/goals/goalManager.ts");
+const { validModelResume, restoreContext, captureModelResume, redactContinuation } = await load("engine/pipeline/modelResume.ts");
 after(async () => { await rm(temporary, { recursive: true, force: true }); });
 
 const item = (track, name, related = []) => ({ id: name, board: "pe-reverse", title: name, category: "memory", signals: ["hook"], mcp_tools: [], path: `kb/pe-reverse/${name}.md`, track, related_paths: related });
@@ -1241,7 +1244,9 @@ test("action reuse includes the observed target content version", async () => {
   const ctx = context({ triage: { sha256: "a".repeat(64) }, state: { executeAction: async () => { calls++; return { success: true, stdout: "observed", stderr: "" }; } } });
   const actions = [{ id: "read", title: "read", dependsOn: [], script: "read_target()" }];
   assert.equal((await executeActionPlan(actions, ctx, {})).success, true);
-  assert.equal((await executeActionPlan(actions, ctx, {})).success, false);
+  assert.equal((await executeActionPlan(actions, ctx, {})).success, true);
+  assert.equal(calls, 1);
+  assert.equal(ctx.state.actionExecutions.at(-1).cacheReuse.executed, false);
   ctx.triage.sha256 = "b".repeat(64);
   assert.equal((await executeActionPlan(actions, ctx, {})).success, true);
   assert.equal(calls, 2);
@@ -1506,4 +1511,602 @@ test("a live stage reports changing usage once and snapshots the last counters s
   })]);
   await pipeline.run("library.txt", "review desk counts", [], { onRunProgress: p => reports.push(p) }, controller.signal, "accounting-fixture", "blue");
   assert.equal(cleared, true);
+});
+
+test("planning fails over immediately to the configured execution backup provider on 502 without leaking primary credentials", async t => {
+  recoveryBrowser(t);
+  const primary = { id: "primary", name: "Primary", baseUrl: "https://primary.example.test/v1", apiKey: "primary-secret" };
+  const backup = { id: "backup", name: "Backup", baseUrl: "https://backup.example.test/v1", apiKey: "backup-secret" };
+  const calls = [], events = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = modelRequest(input, init);
+    const body = await request.json();
+    calls.push({ url: request.url, auth: request.headers.get("authorization"), model: body.model });
+    if (request.url.startsWith(primary.baseUrl)) return new Response("Upstream unavailable", { status: 502 });
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: "backup plan" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  const ctx = context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } } } });
+  await new LlmStreamStage().execute(ctx, { onHealthEvent: event => events.push(event) });
+  assert.equal(ctx.state.fullContent, "backup plan");
+  assert.equal(ctx.llmTelemetry.provider, "Backup");
+  assert.equal(ctx.llmTelemetry.model, "backup-model");
+  assert.deepEqual(calls, [
+    { url: "https://primary.example.test/v1/chat/completions", auth: "Bearer primary-secret", model: "primary-model" },
+    { url: "https://backup.example.test/v1/chat/completions", auth: "Bearer backup-secret", model: "backup-model" },
+  ]);
+  assert.ok(events.some(event => event.layer === "model" && event.status === "degraded" && event.recovery === "alternate"));
+  assert.ok(events.some(event => event.layer === "model" && event.status === "healthy" && event.recovery === "alternate"));
+});
+
+test("pipeline snapshots llmService execution fallback and honors live revocation", async t => {
+  recoveryBrowser(t);
+  const primary = { id: "p-live", name: "Primary", baseUrl: "https://primary.example.test/v1", apiKey: "primary-secret", model: "primary-model" };
+  const backup = { id: "b-live", name: "Backup", baseUrl: "https://backup.example.test/v1", apiKey: "backup-secret", model: "backup-model" };
+  const methods = ["getModel", "getActiveProviderId", "getActiveProvider", "getBaseUrl", "getApiKey", "getExecutionFallback", "getExecutionFallbackProviderId"];
+  const original = Object.fromEntries(methods.map(key => [key, llmService[key]]));
+  let activeFallbackId = backup.id;
+  const urls = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const request = modelRequest(input, init);
+    urls.push(request.url);
+    if (request.url.startsWith(primary.baseUrl)) return new Response("Upstream unavailable", { status: 502 });
+    return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: "backup recovered" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+  });
+  try {
+    llmService.getModel = () => primary.model;
+    llmService.getActiveProviderId = () => primary.id;
+    llmService.getActiveProvider = () => primary;
+    llmService.getBaseUrl = () => primary.baseUrl;
+    llmService.getApiKey = () => primary.apiKey;
+    llmService.getExecutionFallback = () => activeFallbackId ? { model: backup.model, provider: { id: backup.id, name: backup.name, baseUrl: backup.baseUrl, apiKey: backup.apiKey } } : undefined;
+    llmService.getExecutionFallbackProviderId = () => activeFallbackId;
+
+    const pipeline = new HarnessPipeline([new LlmStreamStage()]);
+    const result = await pipeline.run("fixture.bin", "inspect", [], {}, undefined, "live-fallback", "blue", {}, { knowledgeSnapshot: true });
+    assert.equal(result.llmTelemetry.provider, "Backup");
+    assert.equal(result.llmTelemetry.model, "backup-model");
+    assert.deepEqual(urls, [
+      "https://primary.example.test/v1/chat/completions",
+      "https://backup.example.test/v1/chat/completions",
+    ]);
+    assert.equal(result.state.modelSnapshot.fallbackGuard(), true);
+    for (const key of ["id", "baseUrl", "apiKey", "model"]) {
+      const originalValue = backup[key];
+      backup[key] += "-changed";
+      assert.equal(result.state.modelSnapshot.fallbackGuard(), false, key);
+      backup[key] = originalValue;
+    }
+    activeFallbackId = "";
+    assert.equal(result.state.modelSnapshot.fallbackGuard(), false);
+  } finally { Object.assign(llmService, original); }
+});
+
+test("verification fails over on 502 without replaying tools, and respects revocation, auth errors and double-502 backoff", async t => {
+  const browser = recoveryBrowser(t);
+  const primary = { id: "primary", name: "Primary", baseUrl: "https://primary.example.test/v1", apiKey: "primary-secret" };
+  const backup = { id: "backup", name: "Backup", baseUrl: "https://backup.example.test/v1", apiKey: "backup-secret" };
+  let executions = 0;
+  const seenProviders = [];
+  t.mock.method(nativeBridge, "execPython", async () => { executions++; return { success: true, stdout: "observed fixture", stderr: "" }; });
+  t.mock.method(nativeBridge, "saveReport", async () => ({ status: "saved" }));
+  t.mock.method(llmService, "complete", async (_messages, options) => {
+    seenProviders.push({ id: options.provider.id, model: options.model });
+    if (options.provider.id === "primary") throw Object.assign(new Error("LLM Error 502: Upstream unavailable"), { status: 502 });
+    return { content: JSON.stringify({ status: "verified", reason: "observed", checks: [{ id: "C1", passed: true, evidenceRef: "execution.stdout", evidenceQuote: "observed fixture" }] }), usage: { totalTokens: 20 } };
+  });
+  const pipeline = new HarnessPipeline([stage("prepare", async ctx => {
+    ctx.state.fullContent = '```goal-plan\n' + JSON.stringify({ checks: [{ id: "C1", criterion: "observe", expected: "fixture" }] }) + '\n```\n```python\nread_fixture()\n```';
+  }), new ForensicsDeliverablesStage()]);
+  const result = await pipeline.run("fixture.txt", "inspect fixture", [], {}, undefined, "fallback-verifier", "blue", {}, {
+    knowledgeSnapshot: true,
+    modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } },
+  });
+  assert.equal(result.runProgress.status, "completed", result.runProgress.reason);
+  assert.equal(executions, 1);
+  assert.deepEqual(seenProviders, [{ id: "primary", model: "primary-model" }, { id: "backup", model: "backup-model" }]);
+
+  // Non-retryable 401 never fails over to backup
+  const authTargets = [];
+  await assert.rejects(recoverModelRequest(context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } } } }), {}, async (_signal, target) => {
+    authTargets.push(target.provider.id);
+    throw Object.assign(new Error("Unauthorized"), { status: 401 });
+  }, recoveryNode), /Unauthorized/);
+  assert.deepEqual(authTargets, ["primary"]);
+
+  // Revoking fallback mid-flight prevents sending requests to the revoked provider
+  let allowed = true;
+  const revokedTargets = [];
+  const revokedResult = await recoverModelRequest(context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" }, fallbackGuard: () => allowed } } }), {
+    onStepNode: step => { if (step.detail.includes("秒后重试")) browser.reconnect(); },
+  }, async (_signal, target) => {
+    revokedTargets.push(target.provider.id);
+    if (revokedTargets.length === 1) { allowed = false; throw Object.assign(new Error("Upstream unavailable"), { status: 502 }); }
+    return "recovered-on-primary";
+  }, recoveryNode);
+  assert.equal(revokedResult, "recovered-on-primary");
+  assert.deepEqual(revokedTargets, ["primary", "primary"]);
+
+  // If both primary and backup return 502, backoff runs and retries primary next
+  const doubleTargets = [];
+  const doubleResult = await recoverModelRequest(context({ state: { modelSnapshot: { provider: primary, model: "primary-model", fallback: { provider: backup, model: "backup-model" } } } }), {
+    onStepNode: step => { if (step.detail.includes("秒后重试")) browser.reconnect(); },
+  }, async (_signal, target) => {
+    doubleTargets.push(target.provider.id);
+    if (doubleTargets.length <= 2) throw Object.assign(new Error("Upstream unavailable"), { status: 502 });
+    return "primary-back";
+  }, recoveryNode);
+  assert.equal(doubleResult, "primary-back");
+  assert.deepEqual(doubleTargets, ["primary", "backup", "primary"]);
+});
+
+const roundtrip = value => JSON.parse(JSON.stringify(value));
+const continuationStorage = () => {
+  let value;
+  return { getItem: key => key === "reverselab_goals_v2" ? value || null : null, setItem: (_key, next) => { value = next; }, removeItem() {} };
+};
+async function settledGoal(manager, id) {
+  if (!manager.getWorkloadCount()) return;
+  await new Promise(resolve => {
+    const unsubscribe = manager.subscribe(() => {
+      if (!manager.getWorkloadCount()) { unsubscribe(); resolve(); }
+    });
+  });
+  assert.ok(!["running", "queued"].includes(manager.getSnapshot().sessions.find(session => session.id === id).status));
+}
+const continuationChecks = [{ id: "C1", criterion: "observe the actual target", expected: "measured evidence" }];
+const streamPlan = content => new Response(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }], usage: { total_tokens: 30 } })}\n\ndata: [DONE]\n\n`);
+function continuationFixture(t, { failure = "verification", action = "python" } = {}) {
+  recoveryBrowser(t);
+  let blocked = true;
+  const calls = { preparation: [], planning: [], tools: [], verification: [], requests: [], contexts: [] };
+  const plan = JSON.stringify({ checks: continuationChecks, actions: action === "mcp" ? [mcpAction()] : [{ id: "read", title: "Observe", script: "read_target()", dependsOn: [] }] });
+  const primary = { id: "current", name: "Current", baseUrl: "https://model.invalid/v1", apiKey: "fixture-secret-never-persist" };
+  t.mock.method(llmService, "getActiveProvider", () => primary);
+  t.mock.method(llmService, "getActiveProviderId", () => primary.id);
+  t.mock.method(llmService, "getProviders", () => [primary]);
+  t.mock.method(llmService, "getApiKey", () => primary.apiKey);
+  t.mock.method(llmService, "getBaseUrl", () => primary.baseUrl);
+  t.mock.method(llmService, "getModel", () => "current-model");
+  t.mock.method(llmService, "getExecutionFallback", () => undefined);
+  t.mock.method(globalThis, "fetch", async request => {
+    const body = await request.json();
+    calls.planning.push(body);
+    if (blocked && failure === "planning") return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: '```python\npartial_side_effect()\n```' } }] })}\n\ndata: ${JSON.stringify({ error: { message: "invalid_api_key", code: "invalid_api_key" } })}\n\n`);
+    return streamPlan(plan);
+  });
+  t.mock.method(nativeBridge, "mcp", async request => {
+    if (request.operation === "list") return { ok: true, connections: [{ id: "fixture", enabled: true, tools: [mcpDefinition()], schemaHash: "synthetic-schema" }] };
+    calls.tools.push(request);
+    return { ok: true, invocationId: "observed", outcome: "completed", catalog: { schemaHash: "synthetic-schema" },
+      result: { content: [{ type: "text", text: 'observed "quoted" value' }], structuredContent: { measured: 17, label: 'a "quote"' } } };
+  });
+  t.mock.method(nativeBridge, "execPython", async script => { calls.tools.push(script); return { success: true, stdout: 'observed "quoted" value', stderr: "" }; });
+  t.mock.method(nativeBridge, "saveReport", async () => ({ status: "saved", report_path: "reports/fixture" }));
+  t.mock.method(llmService, "complete", async (messages, options) => {
+    const payload = JSON.parse(messages[1].content);
+    calls.verification.push({ payload, options });
+    if (blocked && (failure === "verification" || failure === "both-verifier" && payload.track === "both" || failure === payload.track)) throw new HealthFault("MODEL_AUTH", "invalid credentials");
+    return { content: JSON.stringify({ status: "verified", checks: payload.plan.checks.map(check => {
+      const prefix = payload.track === "both" ? check.id.split(".")[0] + "." : "";
+      const ref = Object.keys(payload.evidence).find(ref => ref.startsWith(prefix) && ref.endsWith(action === "mcp" ? ".mcp" : ".stdout"));
+      return { id: check.id, passed: true, evidenceRef: ref, evidenceQuote: action === "mcp" ? '"measured":17' : payload.evidence[ref] };
+    }) }), usage: { totalTokens: 20 } };
+  });
+  const pipeline = new HarnessPipeline([stage("prepare", async ctx => {
+    calls.preparation.push(ctx.track);
+    ctx.kbRouting = { content: "pinned method", matchedTechniques: ["fixture/method"] };
+    ctx.history = [{ role: "assistant", content: `synthetic credential echo: ${primary.apiKey}` }];
+    Object.assign(ctx.state, {
+      knowledgePins: [{ installationId: "fixture", id: "fixture.pack", version: "1", digest: "fixed", source: "fixture" }],
+      knowledgeSnapshot: true, kbDocuments: [{ path: "fixture/method", content: "retained instructions" }],
+      attemptedKbPaths: ["failed/method"], routeHistory: [{ paths: ["failed/method"], failure: "missing", reason: "no observation", evidenceFingerprint: "old-evidence" }],
+      acceptancePlan: { target: ctx.target, objective: ctx.prompt, scope: ctx.track, checks: continuationChecks },
+    });
+  }), new LlmStreamStage(), new ForensicsDeliverablesStage()]);
+  const runner = async (request, callbacks, signal) => {
+    calls.requests.push(request);
+    const ctx = await pipeline.run(request.target, request.objective, request.history || [], callbacks, signal, request.id, request.track, request.budget,
+      { modelResume: request.modelResume, resumeBinding: request.resumeBinding, workspaceRoot: "/fixture-workspace", reportNamespace: request.id });
+    calls.contexts.push(ctx);
+    return ctx;
+  };
+  return { calls, runner, primary, allow: () => { blocked = false; } };
+}
+
+for (const track of ["red", "blue"]) for (const cursor of ["planning", "verification"]) {
+  test(`manual ${track} ${cursor} continuation survives JSON and fresh manager without tool replay`, { timeout: 10000 }, async t => {
+    const fixture = continuationFixture(t, { failure: cursor });
+    const saved = continuationStorage();
+    let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+    const id = manager.submit("fixture.bin", "inspect original objective", track, { maxTokens: 100000, maxDurationMs: 100000 });
+    await settledGoal(manager, id);
+    const before = roundtrip(manager.getSnapshot().records[id]);
+    assert.equal(before.progress.status, "blocked");
+    assert.equal(before.progress.checkpoint.modelResume?.cursor, cursor);
+    assert.equal(fixture.calls.tools.length, cursor === "verification" ? 1 : 0);
+    assert.doesNotMatch(JSON.stringify(before.progress.checkpoint), /fixture-secret-never-persist|modelSnapshot|fallbackGuard|partial_side_effect/);
+    assert.doesNotMatch(saved.getItem("reverselab_goals_v2"), /fixture-secret-never-persist|modelSnapshot|fallbackGuard/);
+    assert.equal(before.progress.checkpoint.modelResume.context.state.kbDocuments[0].content, "retained instructions");
+    fixture.allow(); fixture.primary.apiKey = "updated-secret";
+    manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+    assert.equal(manager.canResume(id), true);
+    const first = manager.resume(id), second = manager.resume(id);
+    assert.deepEqual(await Promise.all([first, second]), [true, false]);
+    await settledGoal(manager, id);
+    const after = manager.getSnapshot().records[id];
+    assert.equal(after.progress.status, "completed", after.progress.reason);
+    assert.equal(fixture.calls.tools.length, 1);
+    assert.equal(fixture.calls.preparation.length, 1);
+    assert.equal(fixture.calls.planning.length, cursor === "planning" ? 2 : 1);
+    assert.equal(fixture.calls.verification.at(-1).options.provider.apiKey, "updated-secret");
+    assert.deepEqual(fixture.calls.verification.at(-1).payload.plan.checks, continuationChecks);
+    assert.equal(after.messages[0].content, before.messages[0].content);
+    assert.equal(after.messages[1].content, before.messages[1].content);
+    assert.equal(after.messages.length, before.messages.length + 1);
+    if (cursor === "verification") {
+      const evidenceNode = before.steps.find(step => step.agentId === "python" && step.status === "done");
+      const resumedVerifier = after.steps.find(step => step.id.startsWith("resume-1:") && step.agentId === "forensics-deliverables" && step.status === "done");
+      assert.ok(resumedVerifier.parentIds.includes(evidenceNode.id), "verification still references the original executed observation");
+    }
+    assert.equal(after.originalRequest.generation, 1);
+    assert.equal(after.originalRequest.revision, 0);
+    assert.ok(after.progress.tokensUsed > before.progress.tokensUsed);
+    assert.deepEqual(fixture.calls.contexts.at(-1).state.routeHistory, before.progress.checkpoint.modelResume.context.state.routeHistory);
+  });
+}
+
+for (const failure of ["red", "blue", "both-verifier"]) {
+  test(`both manual continuation retains completed branches (${failure}) and final failed usage`, { timeout: 10000 }, async t => {
+    const fixture = continuationFixture(t, { failure, action: "mcp" });
+    const saved = continuationStorage();
+    let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+    const id = manager.submit("fixture.bin", "inspect both scopes", "both", { maxTokens: 100000 });
+    await settledGoal(manager, id);
+    const before = roundtrip(manager.getSnapshot().records[id]);
+    assert.equal(before.progress.status, "blocked");
+    assert.equal(before.progress.checkpoint.modelResume?.cursor, failure === "both-verifier" ? "both-verifier" : "branches");
+    const priorTools = fixture.calls.tools.length;
+    const priorVerifications = fixture.calls.verification.length;
+    const priorUsage = before.progress.tokensUsed;
+    assert.equal(priorVerifications, failure === "both-verifier" ? 3 : 2);
+    assert.ok(priorUsage > 100, "failed verifier input tokens remain charged");
+    const malformed = roundtrip(before.progress.checkpoint.modelResume);
+    const completedTrack = failure === "red" ? "blue" : "red";
+    malformed.branches[completedTrack].context.deliverables.executionOutput = { success: true, stdout: {}, stderr: "" };
+    assert.equal(validModelResume(malformed, before.progress.checkpoint.modelResume.binding), false);
+    fixture.allow();
+    manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+    assert.equal(manager.canResume(id), true);
+    assert.equal(await manager.resume(id), true);
+    await settledGoal(manager, id);
+    const record = manager.getSnapshot().records[id];
+    assert.equal(record.progress.status, "completed", record.progress.reason);
+    assert.equal(fixture.calls.tools.length, priorTools);
+    assert.equal(fixture.calls.planning.length, 2);
+    assert.equal(fixture.calls.preparation.length, 2);
+    assert.deepEqual(fixture.calls.verification.slice(priorVerifications).map(call => call.payload.track), failure === "both-verifier" ? ["both"] : [failure, "both"]);
+    assert.equal(record.progress.tokensUsed, priorUsage + (failure === "both-verifier" ? 20 : 40));
+    const evidence = fixture.calls.verification.at(-1).payload.evidence["red.actions.inspect.mcp"];
+    assert.equal(typeof evidence, "string");
+    assert.equal(JSON.parse(evidence).result.structuredContent.label, 'a "quote"');
+    assert.ok(evidence.includes('"measured":17'));
+  });
+}
+
+test("both resumed verifiers reserve disjoint token allowances before either request settles", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t);
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect both scopes", "both", { maxTokens: 100000 });
+  await settledGoal(manager, id);
+  const before = manager.getSnapshot().records[id];
+  for (const branch of Object.values(before.progress.checkpoint.modelResume.branches)) assert.equal(branch.cursor, "verification");
+  const priorTools = fixture.calls.tools.length;
+  const allowances = {};
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const complete = llmService.complete;
+  t.mock.method(llmService, "complete", async (messages, options) => {
+    const track = JSON.parse(messages[1].content).track;
+    if (track === "both") return complete(messages, options);
+    allowances[track] = estimateMessageTokens(messages) + options.maxTokens;
+    if (Object.keys(allowances).length === 2) release();
+    await gate;
+    return { ...await complete(messages, options), usage: { totalTokens: allowances[track] - 1 } };
+  });
+  fixture.allow();
+  manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  assert.equal(await manager.resume(id), true);
+  await settledGoal(manager, id);
+  const available = fixture.calls.requests.at(-1).budget.maxTokens;
+  const branchTokens = available - Math.min(8192, Math.floor(available / 3));
+  assert.deepEqual(allowances, { red: Math.floor(branchTokens / 2), blue: branchTokens - Math.floor(branchTokens / 2) });
+  assert.equal(manager.getSnapshot().records[id].progress.status, "completed");
+  assert.ok(manager.getSnapshot().records[id].progress.tokensUsed <= 100000);
+  assert.equal(fixture.calls.tools.length, priorTools);
+});
+
+test("repeated both verifier blocks preserve clean execution summaries without replaying tools", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t);
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect both scopes", "both");
+  await settledGoal(manager, id);
+  const initial = roundtrip(manager.getSnapshot().records[id].progress.checkpoint.modelResume.branches);
+  const priorTools = fixture.calls.tools.length;
+  for (const branch of Object.values(initial)) assert.doesNotMatch(branch.context.summary, /\[blocked:/);
+  for (let generation = 1; generation <= 2; generation++) {
+    manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+    assert.equal(await manager.resume(id), true);
+    await settledGoal(manager, id);
+    const checkpoint = manager.getSnapshot().records[id].progress.checkpoint.modelResume;
+    assert.equal(checkpoint.binding.generation, generation);
+    for (const track of ["red", "blue"]) {
+      assert.deepEqual(checkpoint.branches[track].context.execution, initial[track].context.execution);
+      assert.equal(checkpoint.branches[track].context.summary, initial[track].context.execution.summary);
+    }
+    assert.equal(fixture.calls.tools.length, priorTools);
+  }
+  fixture.allow();
+  assert.equal(await manager.resume(id), true);
+  await settledGoal(manager, id);
+  const record = manager.getSnapshot().records[id];
+  assert.equal(record.progress.status, "completed");
+  assert.doesNotMatch(record.deliverables.summary, /\[blocked:/);
+  assert.doesNotMatch(record.messages.at(-1).content, /\[blocked:/);
+  for (const track of ["red", "blue"]) {
+    assert.deepEqual(fixture.calls.contexts.at(-1).state.branches[track].state.modelExecutionBundle, initial[track].context.execution);
+  }
+  assert.equal(fixture.calls.tools.length, priorTools);
+});
+
+test("structured action MCP evidence reaches the actual verifier with exact JSON quotes", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t, { action: "mcp" });
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect observed MCP data", "blue");
+  await settledGoal(manager, id);
+  const snapshot = manager.getSnapshot().records[id].progress.checkpoint.modelResume;
+  assert.equal(typeof snapshot.context.execution.evidence["actions.inspect.mcp"], "string");
+  fixture.allow();
+  manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  assert.equal(await manager.resume(id), true);
+  await settledGoal(manager, id);
+  assert.equal(manager.getSnapshot().records[id].progress.status, "completed");
+  assert.equal(fixture.calls.tools.length, 1);
+  assert.equal(JSON.parse(fixture.calls.verification.at(-1).payload.evidence["actions.inspect.mcp"]).result.structuredContent.measured, 17);
+});
+
+test("manual verifier continuation also skips a standalone Python script", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t);
+  t.mock.method(globalThis, "fetch", async () => streamPlan(`\`\`\`goal-plan\n${JSON.stringify({ checks: continuationChecks })}\n\`\`\`\n\`\`\`python\nread_target()\n\`\`\``));
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect", "blue");
+  await settledGoal(manager, id);
+  assert.equal(manager.getSnapshot().records[id].progress.checkpoint.modelResume.cursor, "verification");
+  assert.equal(fixture.calls.tools.length, 1);
+  fixture.allow();
+  manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  assert.equal(await manager.resume(id), true); await settledGoal(manager, id);
+  assert.equal(manager.getSnapshot().records[id].progress.status, "completed");
+  assert.equal(fixture.calls.tools.length, 1);
+});
+
+test("repeated verifier blocks keep the same execution bundle and never repeat tools", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t);
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect", "blue");
+  await settledGoal(manager, id);
+  const evidence = roundtrip(manager.getSnapshot().records[id].progress.checkpoint.modelResume.context.execution);
+  for (let generation = 1; generation <= 2; generation++) {
+    manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+    assert.equal(await manager.resume(id), true); await settledGoal(manager, id);
+    const checkpoint = manager.getSnapshot().records[id].progress.checkpoint.modelResume;
+    assert.equal(checkpoint.binding.generation, generation);
+    assert.deepEqual(checkpoint.context.execution, evidence);
+    assert.equal(fixture.calls.tools.length, 1);
+  }
+  fixture.allow();
+  assert.equal(await manager.resume(id), true); await settledGoal(manager, id);
+  assert.equal(manager.getSnapshot().records[id].progress.status, "completed");
+  assert.equal(fixture.calls.tools.length, 1);
+});
+
+test("both continuation does not reopen a non-model-blocked peer", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t, { failure: "blue" });
+  const complete = llmService.complete;
+  t.mock.method(llmService, "complete", async (messages, options) => {
+    const payload = JSON.parse(messages[1].content);
+    if (payload.track === "red") return { content: JSON.stringify({ status: "continue", reason: "missing observation", checks: [] }), usage: { totalTokens: 20 } };
+    return complete(messages, options);
+  });
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect", "both");
+  await settledGoal(manager, id);
+  const snapshot = manager.getSnapshot().records[id].progress.checkpoint.modelResume;
+  assert.equal(snapshot.branches.red.cursor, undefined);
+  assert.equal(snapshot.branches.blue.cursor, "verification");
+  const before = { planning: fixture.calls.planning.length, tools: fixture.calls.tools.length, preparation: fixture.calls.preparation.length };
+  fixture.allow();
+  manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  assert.equal(await manager.resume(id), true); await settledGoal(manager, id);
+  assert.deepEqual({ planning: fixture.calls.planning.length, tools: fixture.calls.tools.length, preparation: fixture.calls.preparation.length }, before);
+  assert.equal(manager.getSnapshot().records[id].progress.status, "blocked");
+  assert.equal(manager.canResume(id), false);
+  assert.equal(fixture.calls.contexts.at(-1).state.branches.red.runProgress.status, "blocked");
+});
+
+test("both planning continuation seeds peer evidence and leaves the completed branch alone", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t, { failure: "none" });
+  const fetch = globalThis.fetch;
+  let denied = true;
+  t.mock.method(globalThis, "fetch", async request => {
+    const payload = await request.clone().json();
+    if (denied && payload.messages.at(-1).content.includes('"track": "red"')) return new Response("Unauthorized", { status: 401 });
+    return fetch(request);
+  });
+  const saved = continuationStorage();
+  let manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  const id = manager.submit("fixture.bin", "inspect", "both");
+  await settledGoal(manager, id);
+  const snapshot = manager.getSnapshot().records[id].progress.checkpoint.modelResume;
+  assert.equal(snapshot.branches.red.cursor, "planning");
+  assert.equal(snapshot.branches.blue.status, "completed");
+  assert.equal(fixture.calls.tools.length, 1);
+  denied = false;
+  manager = new GoalManager(fixture.runner, saved, undefined, "/fixture-workspace");
+  assert.equal(await manager.resume(id), true); await settledGoal(manager, id);
+  assert.equal(manager.getSnapshot().records[id].progress.status, "completed");
+  assert.equal(fixture.calls.preparation.length, 2);
+  assert.equal(fixture.calls.planning.length, 2, "only resumed red plus original blue planning");
+  assert.match(fixture.calls.planning.at(-1).messages.at(-1).content, /peerMessages[\s\S]*observed/);
+  assert.equal(fixture.calls.tools.length, 2, "red's unexecuted observation runs once");
+});
+
+test("tool failures, negative verification and cancellation never produce a manual model continuation", { timeout: 10000 }, async t => {
+  const fixture = continuationFixture(t, { failure: "none" });
+  const complete = llmService.complete, execute = nativeBridge.execPython;
+  for (const mode of ["tool", "negative", "cancelled", "exhausted"]) {
+    t.mock.method(nativeBridge, "execPython", mode === "tool" ? async () => ({ success: false, stdout: "", stderr: "tool failed" }) : execute);
+    t.mock.method(llmService, "complete", mode === "negative" ? async () => ({ content: '{"status":"continue","checks":[]}', usage: { totalTokens: 20 } }) : complete);
+    const manager = new GoalManager(fixture.runner, continuationStorage(), undefined, "/fixture-workspace");
+    const id = manager.submit("fixture.bin", "inspect", "blue", mode === "exhausted" ? { maxTokens: 1 } : undefined);
+    if (mode === "cancelled") manager.cancel(id);
+    await settledGoal(manager, id);
+    assert.equal(manager.canResume(id), false, mode);
+    assert.equal(manager.getSnapshot().records[id].progress?.checkpoint?.modelResume, undefined, mode);
+  }
+});
+
+test("MCP discovery finishes before model recovery selects a backup and revocation prevents dispatch", async t => {
+  const browser = recoveryBrowser(t);
+  const primary = { id: "primary", name: "Primary", baseUrl: "https://primary.invalid", apiKey: "primary-key" };
+  const backup = { id: "backup", name: "Backup", baseUrl: "https://backup.invalid", apiKey: "backup-key" };
+  let allowed = true, discoveryCount = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.mock.method(nativeBridge, "mcp", async () => { discoveryCount++; await gate; allowed = false; return { ok: true, connections: [] }; });
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async request => {
+    requests.push(request.url);
+    if (requests.length === 1) return new Response("bad gateway", { status: 502 });
+    return streamPlan("recovered primary plan");
+  });
+  const ctx = context({ state: { modelSnapshot: { provider: primary, model: "primary", fallback: { provider: backup, model: "backup" }, fallbackGuard: () => allowed } } });
+  const running = new LlmStreamStage().execute(ctx, { onStepNode: step => { if (step.detail.includes("秒后重试")) browser.reconnect(); } });
+  assert.equal(requests.length, 0);
+  release(); await running;
+  assert.equal(discoveryCount, 1);
+  assert.deepEqual(requests, ["https://primary.invalid/chat/completions", "https://primary.invalid/chat/completions"]);
+});
+
+test("whitelisted snapshots reject bad binding, version, shape, functions and partial plans", () => {
+  const binding = { workspace: "fixture", goalId: "test", target: "fixture.bin", objective: "inspect hook", originalObjective: "inspect hook", track: "blue", revision: 0, generation: 0 };
+  const ctx = context({ state: { resumeBinding: binding, modelSnapshot: { provider: { apiKey: "private" } }, fullContent: "partial text", executeAction() {} } });
+  const saved = roundtrip(captureModelResume(ctx, "planning"));
+  assert.equal(validModelResume(saved, binding), true);
+  assert.doesNotMatch(JSON.stringify(saved), /modelSnapshot|private|partial text|executeAction/);
+  for (const key of Object.keys(binding)) {
+    const bad = roundtrip(saved); bad.binding[key] = typeof binding[key] === "number" ? 9 : "changed";
+    assert.equal(validModelResume(bad, binding), false, key);
+  }
+  for (const mutate of [s => s.version = 2, s => s.cursor = "tool", s => delete s.context.state.unknownMcpInvocations,
+    s => s.context.summary = "partial side effect", s => s.context.state.knowledgePins = [{}], s => s.context.state.actionResults = { invalid: {} },
+    s => s.context.state.acceptancePlan = { target: "wrong", objective: binding.objective, checks: continuationChecks },
+    s => s.context.state.knowledgeEvidence = {}, s => s.context.state.knowledgeEvidence = [{ state: "observed" }],
+    s => s.context.state.knowledgeMethods = [{}], s => s.context.state.actionResultSources = { forged: { nodeId: "fake" } },
+    s => s.context.state.modelSnapshot = {}, s => s.context.state.kbDocuments = () => {}, s => s.context.execution = {}]) {
+    const bad = roundtrip(saved); mutate(bad); assert.equal(validModelResume(bad, binding), false);
+  }
+  assert.equal(validModelResume({ target: binding.target, objective: binding.objective, track: binding.track }, binding), false);
+  assert.equal(redactContinuation({ text: "secret-value secret%2Fencoded", nested: ["secret/encoded"] }, ["secret-value", "secret/encoded"]).nested[0], "[redacted]");
+});
+
+for (const requestedTrack of ["red", "blue", "both"]) test(`${requestedTrack} Harness gates a cross-domain parallel knowledge join`, async t => {
+  const executions = [], assessments = [], nodes = new Map();
+  const methodId = (track, name) => `reverselab://${"a".repeat(32)}/example.composition/${track}/${name}`;
+  t.mock.method(nativeBridge, "execPython", async script => {
+    const [track, name] = script.split("\n").at(-1).split(":");
+    executions.push(`${track}:${name}`);
+    await new Promise(resolve => setImmediate(resolve));
+    return { success: true, stdout: JSON.stringify({ target: "fixture.bin", observations: [{ name: `${track}.${name}`, state: "observed", value: name === "join" ? "correlated" : true, source: `synthetic:${name}` }] }), stderr: "" };
+  });
+  t.mock.method(nativeBridge, "saveReport", async () => ({ status: "saved" }));
+  t.mock.method(llmService, "complete", async messages => {
+    const payload = JSON.parse(messages[1].content);
+    assessments.push(payload);
+    return { content: JSON.stringify({ status: "verified", reason: "Synthetic adapter correlation", checks: payload.plan.checks.map(check => {
+      const prefix = payload.track === "both" ? check.id.split(".")[0] + "." : "";
+      const ref = `${prefix}actions.join.stdout`;
+      return { id: check.id, passed: true, evidenceRef: ref, evidenceQuote: payload.evidence[ref] };
+    }) }), usage: { totalTokens: 10 } };
+  });
+  const pipeline = new HarnessPipeline([stage("synthetic-plan", async ctx => {
+    ctx.triage = { targetPath: ctx.target, sha256: "a".repeat(64), board: "general" };
+    const track = ctx.track;
+    const methods = ["read", "trace", "join"].map((name, index) => ({ id: methodId(track, name), title: name, track,
+      available: true, document: `doc/${track}/${name}`, domain: index === 0 ? "binary" : "protocol", signals: [],
+      requiresEvidence: name === "join" ? [`${track}.read`, `${track}.trace`] : [], produces: [`${track}.${name}`], toolRequirements: ["python"],
+      ...(name === "join" ? { when: { all: ["read", "trace"].map(key => ({ evidence: `${track}.${key}`, state: "observed" })) } } : {}) }));
+    ctx.state.knowledgeGraph = { methods, documents: [], bindings: [], networks: [{ id: `network/${track}`, track, nodes: methods.map(method => method.id), entrypoints: methods.slice(0, 2).map(method => method.id),
+      relations: ["read", "trace"].map(name => ({ from: methodId(track, "join"), to: methodId(track, name), type: "depends_on" })) }] };
+    assert.equal(knowledgeMethodState(ctx, methodId(track, "join")).ready, false);
+    ctx.state.fullContent = JSON.stringify({ checks: [{ id: "C1", criterion: "correlate both observations", expected: "correlated" }],
+      actions: ["read", "trace", "join"].map(name => ({ id: name, title: name, methodId: methodId(track, name), dependsOn: name === "join" ? ["read", "trace"] : [], script: `${track}:${name}` })) });
+  }), new ForensicsDeliverablesStage()]);
+  const result = await pipeline.run("fixture.bin", "correlate binary and protocol observations", [], { onStepNode: node => nodes.set(node.id, node) }, undefined, `composition-${requestedTrack}`, requestedTrack, { maxDurationMs: 10000 }, { knowledgeSnapshot: true });
+  assert.equal(result.runProgress.status, "completed", result.runProgress.reason);
+  const branches = requestedTrack === "both" ? Object.values(result.state.branches) : [result];
+  for (const ctx of branches) {
+    assert.equal(knowledgeMethodState(ctx, methodId(ctx.track, "join")).ready, true);
+    assert.equal(currentKnowledgeEvidence(ctx)[`${ctx.track}.join`].state, "observed");
+    assert.ok(executions.indexOf(`${ctx.track}:join`) > executions.indexOf(`${ctx.track}:trace`));
+    assert.ok([...nodes.values()].some(node => node.id.includes("action:join") && node.parentIds?.length >= 2));
+  }
+  assert.equal(executions.length, requestedTrack === "both" ? 6 : 3);
+  assert.equal(assessments.length, requestedTrack === "both" ? 3 : 1);
+  if (requestedTrack === "both") assert.equal(assessments.at(-1).plan.scope, "goal");
+});
+
+test("knowledge evidence and cache provenance survive validated planning continuation", async t => {
+  let calls = 0;
+  const methodId = `reverselab://${"a".repeat(32)}/example.composition/read`;
+  const binding = { workspace: "fixture", goalId: "test", target: "fixture.bin", objective: "inspect hook", originalObjective: "inspect hook", track: "blue", revision: 0, generation: 0 };
+  t.mock.method(nativeBridge, "execPython", async () => { calls++; return { success: true, stdout: JSON.stringify({ target: binding.target,
+    observations: [{ name: "bytes", state: "observed", value: 42, source: "synthetic probe" }] }), stderr: "" }; });
+  const ctx = context({ triage: { sha256: "a".repeat(64) }, state: { resumeBinding: binding,
+    knowledgeGraph: { methods: [{ id: methodId, track: "blue", requiresEvidence: [], toolRequirements: ["python"] }], networks: [] } } });
+  const actions = [{ id: "read", title: "read", dependsOn: [], methodId, script: "read_fixture()" }];
+  assert.equal((await executeActionPlan(actions, ctx, {})).success, true);
+  const saved = roundtrip(captureModelResume(ctx, "planning"));
+  assert.equal(validModelResume(saved, binding), true);
+  const restored = context();
+  restoreContext(restored, saved.context, "planning");
+  assert.equal(currentKnowledgeEvidence(restored).bytes.value, 42);
+  assert.equal((await executeActionPlan(actions, restored, {})).success, true);
+  assert.equal(calls, 1);
+  assert.equal(restored.state.knowledgeEvidence.length, 1);
+  assert.equal(restored.state.actionExecutions.at(-1).cacheReuse.executed, false);
+  const corrupt = roundtrip(saved);
+  Object.values(corrupt.context.state.actionResultSources)[0].track = "red";
+  assert.equal(validModelResume(corrupt, binding), false);
+});
+
+test("unknown MCP ledger survives planning continuation and prevents replay with new schema and peers", async t => {
+  let invocations = 0;
+  t.mock.method(nativeBridge, "mcp", async () => { invocations++; return { ok: false, error: { code: "connection-lost", message: "response lost", outcome: "unknown" } }; });
+  const binding = { workspace: "fixture", goalId: "test", target: "fixture.bin", objective: "inspect hook", originalObjective: "inspect hook", track: "blue", revision: 0, generation: 0 };
+  const ctx = context({ state: { resumeBinding: binding, mcpTools: [mcpDefinition()] } });
+  assert.equal((await executeActionPlan([mcpAction()], ctx, {})).success, false);
+  const saved = roundtrip(captureModelResume(ctx, "planning"));
+  assert.equal(validModelResume(saved, binding), true);
+  const restored = context({ state: { mcpTools: [{ ...mcpDefinition(), schemaHash: "new-schema" }],
+    readPeerEvidence: () => ({ messages: [{ from: "red", type: "evidence", payload: { content: "new observation" } }], parentIds: [] }) } });
+  restoreContext(restored, saved.context, "planning");
+  const replay = await executeActionPlan([mcpAction("new-action-id")], restored, {});
+  assert.equal(replay.success, false);
+  assert.match(replay.stderr, /结果未知/);
+  assert.equal(invocations, 1);
 });

@@ -3,6 +3,8 @@ import type { TrackVerification } from "./contract";
 import { isHashObjective, verifyTargetEvidence } from "./evidence";
 import { verifyGoalWithModel } from "../pipeline/goalVerifier";
 import { targetVersion } from "../pipeline/observationIdentity";
+import { normalizeEvidence } from "../pipeline/modelResume";
+import { currentKnowledgeEvidence } from "../pipeline/knowledgeRuntime";
 
 /** A final assessment of the original objective, after both scoped assessments. */
 export async function verifyBothGoal(
@@ -41,13 +43,15 @@ export async function verifyBothGoal(
       return { verification: { ...initial, reason: `${ctx.track} 缺少与当前目标绑定的验收计划或执行证据` }, context: combined };
     }
     checks.push(...plan.checks.map((check: { id: string; criterion: string; expected: string }) => ({ ...check, id: `${ctx.track}.${check.id}`, criterion: `${ctx.track}: ${check.criterion}` })));
-    const sources: Record<string, string> = ctx.state.executionEvidence ?? { "execution.stdout": output.stdout || "" };
+    const sources = normalizeEvidence(ctx.state.executionEvidence ?? { "execution.stdout": output.stdout || "" });
     for (const [ref, text] of Object.entries(sources)) evidence[`${ctx.track}.${ref}`] = text;
     scripts.push(`# ${ctx.track}\n${ctx.deliverables?.script || ""}`);
     programs[ctx.track] = ctx.state.verificationProgram || { script: ctx.deliverables?.script || "" };
   }
   combined.state.acceptancePlan = { target, objective, scope: "goal", checks };
   combined.state.executionEvidence = evidence;
+  combined.state.verificationKnowledgeEvidence = Object.fromEntries(contexts.flatMap(ctx => Object.entries(currentKnowledgeEvidence(ctx)).map(([name, item]) =>
+    [`${ctx.track}.${name}`, { ...item, claims: item.claims.map(claim => ({ ...claim, outputRef: `${ctx.track}.${claim.outputRef}` })) }])));
   combined.state.verificationProgram = programs;
   combined.state.verificationParentIds = contexts.flatMap(ctx => ctx.state.lastStepId ? [`${ctx.track}:${ctx.state.lastStepId}`] : [`branch:${ctx.track}`]);
   callbacks.onStepNode?.({ id: "branch:join", parentIds: contexts.flatMap(ctx => ctx.state.lastStepId ? [`${ctx.track}:${ctx.state.lastStepId}`] : [`branch:${ctx.track}`]), agentId: "coordinator", title: "核验完整目标", status: "running", timestamp: Date.now() });

@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "2.0.0-beta4"
+version = "2.0.0-beta5"
 description = "ReverseLab desktop analysis workspace"
 authors = ["ReverseLab contributors"]
 edition = "2021"

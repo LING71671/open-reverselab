@@ -240,6 +240,7 @@ export class LlmService {
       localStorage.setItem("reverselab_active_provider_id", id);
       this.activeProviderId = id;
       if (readPreference("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
+      if (readPreference("reverselab_execution_fallback_provider") === id) this.setExecutionFallbackProviderId("");
     }
   }
 
@@ -262,6 +263,7 @@ export class LlmService {
     return this.serialize(async () => {
       await this.commitProviders(this.providers.filter(p => p.id !== id));
       if (readPreference("reverselab_evidence_fallback_provider") === id) this.setEvidenceFallbackProviderId("");
+      if (readPreference("reverselab_execution_fallback_provider") === id) this.setExecutionFallbackProviderId("");
       if (this.activeProviderId === id) {
         const next = this.providers[0];
         if (next) this.setActiveProviderId(next.id);
@@ -310,6 +312,25 @@ export class LlmService {
   public setEvidenceFallbackProviderId(id: string): void {
     if (id && (id === this.activeProviderId || !this.providers.some(p => p.id === id))) throw new Error("请选择其他已保存的提供商");
     localStorage.setItem("reverselab_evidence_fallback_provider", id);
+  }
+
+  public getExecutionFallbackProviderId(): string {
+    const id = readPreference("reverselab_execution_fallback_provider");
+    return id && id !== this.activeProviderId && this.providers.some(p => p.id === id) ? id : "";
+  }
+
+  public setExecutionFallbackProviderId(id: string): void {
+    if (id && (id === this.activeProviderId || !this.providers.some(p => p.id === id))) throw new Error("请选择其他已保存的提供商");
+    localStorage.setItem("reverselab_execution_fallback_provider", id);
+  }
+
+  public getExecutionFallback(): { provider: ProviderConfig; model: string } | undefined {
+    const id = this.getExecutionFallbackProviderId();
+    if (!id) return undefined;
+    const provider = this.providers.find(p => p.id === id);
+    const model = this.getModel(id);
+    if (!provider?.baseUrl || !model) return undefined;
+    return { model, provider: { id: provider.id, name: provider.name, baseUrl: provider.baseUrl, apiKey: provider.apiKey || "" } };
   }
 
   public getBaseUrl(): string {

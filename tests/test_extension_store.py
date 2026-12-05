@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -37,6 +38,273 @@ def make_package(root: Path, pack_id: str = "example.integrity", version: str = 
 def install(store, source):
     inspection = store.inspect(str(source))
     return store.install(inspection["inspectionId"], inspection["entries"][0]["id"])
+
+
+@pytest.fixture(scope="module")
+def knowledge_schema():
+    return json.loads((ROOT / "schemas/extension-knowledge.schema.json").read_bytes())
+
+
+def metadata_schema_accepts(value, rule, definitions):
+    """Check the entity metadata's schema subset without a third-party dependency."""
+    assert set(rule) <= {"$ref", "type", "required", "properties", "items", "enum", "minLength", "maxLength", "pattern", "anyOf"}
+    if "$ref" in rule:
+        assert set(rule) == {"$ref"} and rule["$ref"].startswith("#/$defs/")
+        return metadata_schema_accepts(value, definitions[rule["$ref"].removeprefix("#/$defs/")], definitions)
+    if "type" in rule and not isinstance(value, {"object": dict, "array": list, "string": str}[rule["type"]]):
+        return False
+    if "enum" in rule and value not in rule["enum"]:
+        return False
+    if "anyOf" in rule and not any(metadata_schema_accepts(value, child, definitions) for child in rule["anyOf"]):
+        return False
+    if isinstance(value, dict):
+        return all(key in value for key in rule.get("required", [])) and all(
+            metadata_schema_accepts(value[key], child, definitions)
+            for key, child in rule.get("properties", {}).items() if key in value
+        )
+    if isinstance(value, list) and "items" in rule:
+        return all(metadata_schema_accepts(item, rule["items"], definitions) for item in value)
+    if isinstance(value, str):
+        return (len(value) >= rule.get("minLength", 0)
+                and len(value) <= rule.get("maxLength", len(value))
+                and ("pattern" not in rule or re.search(rule["pattern"], value) is not None))
+    return True
+
+
+def test_entity_metadata_schema_and_standalone_contract(knowledge_schema):
+    definitions = knowledge_schema["$defs"]
+    entity = definitions["entity"]
+    assert entity["required"] == ["id", "title", "track"]
+    for group in ("document", "method", "network"):
+        assert {"$ref": "#/$defs/entity"} in definitions[group]["allOf"]
+    for field in ("provenance", "validation"):
+        assert entity["properties"][field] == {"$ref": f"#/$defs/{field}"}
+    assert definitions["provenance"]["anyOf"][0]["items"]["required"] == ["source"]
+    assert definitions["validation"]["anyOf"][0] == {"required": ["status"]}
+    assert definitions["validation"]["anyOf"][1]["required"] == ["prerequisites", "toolMappings"]
+    assert definitions["validation"]["properties"]["status"]["enum"] == ["unverified", "validated", "rejected"]
+    assert (ROOT / "scripts/misc/extension_protocol.py").read_bytes() == (
+        ROOT / "tools/skills/create-reverselab-extension/scripts/package_extension.py"
+    ).read_bytes()
+
+
+@pytest.mark.parametrize("group", ["documents", "methods", "networks"])
+@pytest.mark.parametrize("metadata", [
+    {},  # Legacy v1 packs need no metadata or migration.
+    {"provenance": []},
+    {"provenance": [{"source": "Synthetic notes"}]},
+    {"provenance": [{"source": "Synthetic notes", "locator": "section 1", "digest": "aB" * 32},
+                    {"source": "Synthetic checks", "digest": "0" * 64, "future": {"preserve": True}}]},
+    {"validation": {"status": "unverified"}},
+    {"validation": {"status": "validated", "evidence": []}},
+    {"validation": {"status": "rejected", "evidence": ["synthetic-check-1"], "future": {"preserve": True}}},
+    {"provenance": [{"source": " 合成笔记 ", "locator": " 第 1 节 "}],
+     "validation": {"status": "validated", "evidence": [" 合成检查 "]}, "future": {"preserve": True}},
+    {"provenance": {"kind": "legacy-document", "source": "kb/shared/general/techniques/integrity.md"}},
+    {"provenance": {"kind": "document-network", "source": "kb/red/general/techniques/attack-network.md",
+                    "semantics": "See source document for the complete branching network."}},
+    {"provenance": {"kind": "document-network", "source": "", "future": {"preserve": [None, True]}}},
+    {"validation": {"prerequisites": "unspecified", "toolMappings": "documented-in-source"}},
+    {"validation": {"prerequisites": "", "toolMappings": "", "evidence": [], "future": {"preserve": True}}},
+    *[{"validation": {"prerequisites": "unspecified", "toolMappings": "documented-in-source", "status": status}}
+      for status in ("unverified", "validated", "rejected")],
+    # Legacy-only fields are optional metadata in the modern status branch.
+    {"validation": {"status": "unverified", "prerequisites": {"future": True}, "toolMappings": None}},
+])
+def test_valid_entity_metadata_matches_schema(tmp_path, knowledge_schema, group, metadata):
+    payload, _ = protocol.load(make_package(tmp_path / "source"))
+    data = json.loads(payload["knowledge.json"])
+    data[group][0].update(metadata)
+    definitions = knowledge_schema["$defs"]
+    assert metadata_schema_accepts(data[group][0], definitions["entity"], definitions)
+    payload["knowledge.json"] = protocol.json_bytes(data)
+    before = dict(payload)
+    protocol.validate(payload)
+    assert payload == before
+
+
+@pytest.mark.parametrize("group", ["documents", "methods", "networks"])
+@pytest.mark.parametrize(("field", "value"), [
+    *[("provenance", value) for value in (None, {}, "notes", True, 1, [None], ["notes"], [[]], [{}])],
+    *[("provenance", [{"source": value}]) for value in (None, "", " \t\n", 1, False, [], {})],
+    *[("provenance", [{"source": "Synthetic notes", "locator": value}])
+      for value in (None, "", " \t\n", 1, False, [], {})],
+    *[("provenance", [{"source": "Synthetic notes", "digest": value}])
+      for value in (None, "", "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n", " " + "a" * 64, 1, False, [], {})],
+    *[("validation", value) for value in (None, [], "validated", True, 1, {})],
+    *[("validation", {"status": value}) for value in (None, "", "observed", "future", "VALIDATED", [], {}, True, 1)],
+    *[("validation", {"status": "validated", "evidence": value})
+      for value in (None, "check", {}, 1, False, [None], [1], [False], [[]], [{}], [""], [" \t\n"], ["check", ""])],
+    ("provenance", {"source": "kb/notes.md"}),
+    *[("provenance", {"kind": kind, "source": "kb/notes.md"})
+      for kind in (None, "", "legacy", "unknown", [], {}, True, 1)],
+    *[("provenance", {"kind": kind}) for kind in ("legacy-document", "document-network")],
+    ("provenance", {"kind": "legacy-document", "source": ""}),
+    *[("provenance", {"kind": kind, "source": value})
+      for kind in ("legacy-document", "document-network") for value in (None, " \t\n", [], {}, True, 1)],
+    # The legacy empty-source allowance must not leak into modern arrays.
+    ("provenance", [{"kind": "document-network", "source": ""}]),
+    ("provenance", [{"source": "valid"}, {"kind": "document-network", "source": ""}]),
+    *[("validation", {key: "unspecified"}) for key in ("prerequisites", "toolMappings")],
+    *[("validation", {"prerequisites": "unspecified", "toolMappings": "documented-in-source", key: value})
+      for key in ("prerequisites", "toolMappings") for value in (None, [], {}, True, 1)],
+    *[("validation", {"prerequisites": "unspecified", "toolMappings": "documented-in-source", "status": value})
+      for value in (None, "", "observed", "future", "VALIDATED", [], {}, True, 1)],
+    *[("validation", {"prerequisites": "unspecified", "toolMappings": "documented-in-source", "evidence": value})
+      for value in (None, "check", [""], [" \t\n"], [1])],
+])
+def test_invalid_entity_metadata_matches_schema(tmp_path, knowledge_schema, group, field, value):
+    payload, _ = protocol.load(make_package(tmp_path / "source"))
+    data = json.loads(payload["knowledge.json"])
+    data[group][0][field] = value
+    definitions = knowledge_schema["$defs"]
+    assert not metadata_schema_accepts(data[group][0], definitions["entity"], definitions)
+    payload["knowledge.json"] = protocol.json_bytes(data)
+    with pytest.raises(ValueError, match=field):
+        protocol.validate(payload)
+
+
+@pytest.mark.parametrize("group", ["documents", "methods", "networks"])
+@pytest.mark.parametrize("metadata", [
+    {"provenance": [{"locator": "section 1"}]}, {"validation": {"status": {}}},
+    {"provenance": {"kind": "document-network"}},
+    {"provenance": [{"kind": "document-network", "source": ""}]},
+    {"validation": {"prerequisites": "unspecified"}},
+    {"validation": {"prerequisites": "unspecified", "toolMappings": "documented-in-source", "status": "observed"}},
+])
+def test_invalid_entity_metadata_never_installs(tmp_path, group, metadata):
+    source = make_package(tmp_path / "source")
+    path = source / "knowledge.json"
+    data = json.loads(path.read_bytes())
+    data[group][0].update(metadata)
+    path.write_bytes(protocol.json_bytes(data))
+    store = ExtensionStore(tmp_path / "store")
+    with pytest.raises(ValueError, match=next(iter(metadata))):
+        install(store, source)
+    assert store.list() == []
+
+
+@pytest.mark.parametrize("status", ["unverified", "validated", "rejected", "legacy", "legacy-empty-network"])
+@pytest.mark.parametrize("selected", [False, True])
+def test_entity_metadata_survives_install_graph_and_export(tmp_path, monkeypatch, status, selected):
+    def no_fetch(*args, **kwargs):
+        pytest.fail("Author-declared provenance must not fetch sources")
+
+    monkeypatch.setattr(store_module, "_read_url", no_fetch)
+    source = make_package(tmp_path / "source")
+    path = source / "knowledge.json"
+    data = json.loads(path.read_bytes())
+    groups = ("documents", "methods", "networks")
+    fields = ("provenance", "validation", "extensions", "futureOptional")
+    for group in groups:
+        for item in data[group]:
+            provenance = [{"source": "Synthetic integrity notes", "locator": item["id"], "digest": "aB" * 32,
+                           "future": {"revision": 1}}]
+            validation = {"status": status, "evidence": ["synthetic-digest-check"], "future": {"environment": "synthetic"}}
+            if status.startswith("legacy"):
+                provenance = {"kind": "legacy-document", "source": "kb/shared/general/techniques/integrity.md",
+                              "future": {"revision": 1}}
+                if group == "networks":
+                    provenance.update(kind="document-network", semantics="See source document for the complete branching network.")
+                    if status == "legacy-empty-network":
+                        provenance["source"] = ""
+                validation = {"prerequisites": "unspecified", "toolMappings": "documented-in-source",
+                              "future": {"environment": "synthetic"}}
+            item.update(
+                provenance=provenance, validation=validation,
+                extensions={"example.future": {"nested": [True, 2]}}, futureOptional=["preserved"],
+            )
+    # Noncanonical formatting catches accidental reserialization, not just data loss.
+    path.write_bytes((json.dumps(data, ensure_ascii=True, indent=1) + "\r\n").encode("utf-8"))
+    store = ExtensionStore(tmp_path / "store")
+    entry = install(store, source)
+    assert (Path(entry["root"]) / "knowledge.json").read_bytes() == path.read_bytes()
+    graph = store.graph()
+    for group in groups:
+        authored = {item["id"]: item for item in data[group]}
+        for item in graph[group]:
+            assert item["source"] == entry["source"]  # Store origin stays distinct from authored provenance.
+            for field in fields:
+                assert item[field] == authored[item["entityId"]][field]
+    predicate = {"evidence": "digest", "state": "observed"}
+    for method in graph["methods"]:
+        # Author validation status is not an observed runtime evidence state.
+        assert protocol.evaluate_condition(predicate, {"digest": method["validation"]}) is None
+        assert protocol.evaluate_condition({"not": predicate}, {"digest": method["validation"]}) is None
+    network_ids = [graph["networks"][0]["id"]] if selected else None
+    exported = store.export(entry["installationId"], network_ids=network_ids)
+    files = store_module._archive_files(base64.b64decode(exported["archiveBase64"]))
+    manifest = protocol.validate(files, archive=True)
+    exported_data = json.loads(files["knowledge.json"])
+    if not selected:
+        assert files["knowledge.json"] == path.read_bytes()
+    for group in groups:
+        authored = {item["id"]: item for item in data[group]}
+        assert len(exported_data[group]) == len(authored)
+        for item in exported_data[group]:
+            original_id = item["origin"]["id"] if selected else item["id"]
+            for field in fields:
+                assert item[field] == authored[original_id][field]
+    other = ExtensionStore(tmp_path / "reimported-store")
+    inspection = other.inspect(archive_base64=exported["archiveBase64"])
+    reinstalled = other.install(inspection["inspectionId"], manifest["id"])
+    reimported_graph = other.graph()
+    for group in groups:
+        assert len(reimported_graph[group]) == len(exported_data[group])
+        for item, expected in zip(reimported_graph[group], exported_data[group]):
+            assert item["source"] == reinstalled["source"]
+            for field in fields:
+                assert item[field] == expected[field]
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_pinned_published_v1_metadata_roundtrip(tmp_path, monkeypatch, knowledge_schema, selected):
+    """Opt-in read-only check of the published pack, without a machine path in tests."""
+    source_path = os.environ.get("REVERSELAB_TEST_PUBLISHED_KB")
+    if not source_path:
+        pytest.skip("Set REVERSELAB_TEST_PUBLISHED_KB to the pinned public v1 pack")
+    source = Path(source_path)
+    payload, archive = protocol.load(source)
+    manifest = protocol.validate(payload, archive)
+    data = json.loads(payload[manifest["knowledge"]])
+    assert len(data["methods"]) == 342 and len(data["networks"]) == 9
+    assert all(item["provenance"]["kind"] == "legacy-document" for item in data["methods"])
+    assert all(item["validation"] == {"prerequisites": "unspecified", "toolMappings": "documented-in-source"}
+               for item in data["methods"])
+    assert all(item["provenance"]["kind"] == "document-network" for item in data["networks"])
+    assert any(item["provenance"]["source"] == "" for item in data["networks"])
+    definitions = knowledge_schema["$defs"]
+    for group in ("documents", "methods", "networks"):
+        assert all(metadata_schema_accepts(item, definitions["entity"], definitions) for item in data[group])
+
+    def no_fetch(*args, **kwargs):
+        pytest.fail("Published metadata checks must stay offline")
+
+    monkeypatch.setattr(store_module, "_read_url", no_fetch)
+    store = ExtensionStore(tmp_path / "store")
+    entry = install(store, source)
+    for name, raw in payload.items():
+        if name != protocol.LOCK:
+            assert (Path(entry["root"]) / name).read_bytes() == raw
+    network_ids = [store.uri(entry["installationId"], item["id"]) for item in data["networks"]] if selected else None
+    exported = store.export(entry["installationId"], network_ids=network_ids)
+    files = store_module._archive_files(base64.b64decode(exported["archiveBase64"]))
+    exported_manifest = protocol.validate(files, archive=True)
+    exported_data = json.loads(files[exported_manifest["knowledge"]])
+    if not selected:
+        assert all(files[name] == raw for name, raw in payload.items() if name != protocol.LOCK)
+    for group in ("documents", "methods", "networks"):
+        authored = {item["id"]: item for item in data[group]}
+        for item in exported_data[group]:
+            original = authored[item["origin"]["id"] if selected else item["id"]]
+            for field in ("provenance", "validation"):
+                assert (field in item) == (field in original)
+                assert item.get(field) == original.get(field)
+    other = ExtensionStore(tmp_path / "reimported-store")
+    inspection = other.inspect(archive_base64=exported["archiveBase64"])
+    reinstalled = other.install(inspection["inspectionId"], exported_manifest["id"])
+    assert (Path(reinstalled["root"]) / exported_manifest["knowledge"]).read_bytes() == files[exported_manifest["knowledge"]]
+    assert protocol.load(source)[0] == payload  # The public checkout is never rewritten.
 
 
 def test_install_export_and_pinned_history(tmp_path):
@@ -215,6 +483,17 @@ def test_three_valued_conditions():
     assert protocol.evaluate_condition({"any": [observed, {"all": []}]}, {}) is True
     assert protocol.evaluate_condition(observed, {"digest": {"state": "observed"}}) is True
     assert protocol.evaluate_condition(observed, {"digest": "absent"}) is False
+
+
+@pytest.mark.parametrize("state", [None, "unknown", "unverified", "conflicted", "future-state", {}, []])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_unresolved_evidence_cannot_satisfy_negated_conditions(state, wrapped):
+    predicate = {"evidence": "digest", "state": "observed"}
+    evidence = {"digest": {"state": state} if wrapped else state}
+    for condition in (predicate, {"not": predicate}, {"all": [predicate]}, {"any": [predicate]}):
+        assert protocol.evaluate_condition(condition, evidence) is None
+    assert protocol.evaluate_condition(predicate, {"digest": {"status": "unverified"}}) is None
+    assert protocol.evaluate_condition(predicate, {"digest": {"status": "observed"}}) is True
 
 
 def test_github_catalog_is_metadata_only_and_pins_slash_ref(tmp_path, monkeypatch):

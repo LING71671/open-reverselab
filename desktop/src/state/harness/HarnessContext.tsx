@@ -76,6 +76,8 @@ function useHarnessState(runtime: WorkspaceRuntime, openWorkspace: (workspace: W
     stopHarness: () => goalManager.cancel(activeSessionId),
     cancelGoal: (id: string) => goalManager.cancel(id),
     saveEvidenceReview: goalManager.saveEvidenceReview.bind(goalManager),
+    canResumeGoal: goalManager.canResume(activeSessionId),
+    resumeGoal: () => goalManager.resume(activeSessionId),
     newSession, selectSession,
     archiveSession: (id: string) => goalManager.archive(id),
     renameSession: (id: string, title: string) => goalManager.rename(id, title),

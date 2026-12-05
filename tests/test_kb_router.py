@@ -2,11 +2,21 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from conftest import load_script_module
 
 
 kb_router = load_script_module("scripts/ctf-website/kb_router.py", "kb_router_test")
 misc_kb_router = load_script_module("scripts/misc/kb_router.py", "misc_kb_router_test")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_kb(monkeypatch, tmp_path, migrated_kb_root):
+    monkeypatch.setenv("REVERSELAB_EXTENSIONS_DIR", str(tmp_path / "empty-extensions"))
+    monkeypatch.setattr(kb_router, "ROOT", str(migrated_kb_root))
+    for router in (kb_router._MISC_ROUTER, misc_kb_router):
+        monkeypatch.setattr(router, "ROOT", migrated_kb_root)
 
 
 def test_kb_router_prioritizes_jwt_signal():

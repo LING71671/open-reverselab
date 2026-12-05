@@ -1,4 +1,5 @@
-import type { PipelineContext, PipelineCallbacks, RunBudget, RunProgress } from "../../core/contracts/pipeline";
+import type { PipelineContext, PipelineCallbacks, RunBudget, RunProgress, ModelResume, ModelResumeBinding, ModelBranchSnapshot } from "../../core/contracts/pipeline";
+import { restoreContext, snapshotContext, validModelResume } from "../pipeline/modelResume";
 import { DagScheduler, type DagNode, type DagNodeResult } from "../runtime/dagScheduler";
 import { AgentMessageBus, type AgentMessage } from "../runtime/agentMessages";
 import { nativeBridge, type PythonExecResult } from "../../services/native/nativeBridge";
@@ -18,7 +19,12 @@ export async function runBothTracks(
   runBranch: BranchRunner,
   goalId: string,
   started = performance.now(),
+  resume?: ModelResume,
+  binding: ModelResumeBinding = { workspace: "", goalId, target, objective, originalObjective: objective, track: "both", revision: 0, generation: 0 },
+  sanitize: (value: ModelResume) => ModelResume = value => value,
+  modelSnapshot?: PipelineContext["state"]["modelSnapshot"],
 ): Promise<PipelineContext> {
+  if (resume && !validModelResume(resume, binding)) throw new Error("无效的 both 续跑快照");
   const verificationReserve = budget.maxTokens === undefined || isHashObjective(objective) ? 0 : Math.min(8192, Math.floor(budget.maxTokens / 3));
   const branchTokens = budget.maxTokens === undefined ? undefined : budget.maxTokens - verificationReserve;
   const results: Partial<Record<"red" | "blue", PipelineContext>> = {};
@@ -33,13 +39,20 @@ export async function runBothTracks(
   const observed = { red: new Set<string>(), blue: new Set<string>() };
   const observations = { red: new Map<string, AgentMessage>(), blue: new Map<string, AgentMessage>() };
   const rounds = { red: 0, blue: 0 };
-  const active = new Set<"red" | "blue">();
+  // Queued branches reserve tokens too; restored contexts do not mean their requests have settled.
+  const active = new Set<"red" | "blue">((["red", "blue"] as const).filter(track => !resume || !!resume.branches?.[track].cursor));
   const roundAllowances: Partial<Record<"red" | "blue", number>> = {};
   const readObservations = (track: "red" | "blue") => {
     for (const key of observations[track].keys()) observed[track].add(key);
     return [...observations[track].values()];
   };
   const sharedExecutions = new Map<string, Promise<PythonExecResult>>();
+  const sharedUnknown = [...new Set(Object.values(resume?.branches || {}).flatMap(branch => branch.context.state.unknownMcpInvocations as string[] || []))];
+  for (const branch of Object.values(resume?.branches || {})) {
+    for (const [identity, output] of Object.entries(branch.context.state.actionResults || {})) {
+      sharedExecutions.set(identity, Promise.resolve(output as unknown as PythonExecResult));
+    }
+  }
   const executeAction = (fingerprint: string, script: string) => {
     if (!sharedExecutions.has(fingerprint)) {
       sharedExecutions.set(fingerprint, nativeBridge.execPython(script, {
@@ -50,10 +63,44 @@ export async function runBothTracks(
     }
     return sharedExecutions.get(fingerprint)!;
   };
-  let messageSequence = 0;
+  if (resume?.branches) {
+    for (const track of ["red", "blue"] as const) {
+      const saved = resume.branches[track];
+      const ctx: PipelineContext = {
+        sessionId: `${goalId}:${track}`, target, prompt: objective, track, history: [], diagnostics: {}, signal,
+        budget: { maxTokens: budget.maxTokens ?? Infinity, maxDurationMs: budget.maxDurationMs ?? Infinity, startedAt: Date.now(), deadline: Infinity,
+          monotonicDeadline: started + (budget.maxDurationMs ?? Infinity), tokensUsed: 0, attempts: 0, usageEstimated: false },
+        state: { modelSnapshot, resumeBinding: { ...binding, track }, workspaceRoot: binding.workspace },
+      };
+      restoreContext(ctx, saved.context, saved.cursor);
+      ctx.state.routeVerified = saved.status === "completed";
+      ctx.state.globalBlocker = saved.status === "blocked";
+      ctx.state.modelFailureCursor = saved.cursor;
+      ctx.runProgress = { status: saved.status, reason: saved.reason, tokensUsed: 0, attempts: saved.context.attempts, elapsedMs: 0 };
+      results[track] = ctx;
+      texts[track] = saved.context.summary;
+      if (ctx.state.lastStepId) lastStepIds[track] = `${track}:${ctx.state.lastStepId}`;
+    }
+    // Rebuild immutable observations without correlations whose receipts may have expired.
+    for (const raw of resume.peerMessages || []) {
+      const message = raw as unknown as AgentMessage;
+      bus.dispatch({ ...message, correlationId: undefined, hopCount: 0 });
+      if (message.type === "evidence") {
+        try {
+          const value = JSON.parse(message.payload.content);
+          const output = value.output || value.execution;
+          if (output && typeof output.success === "boolean" && typeof output.stdout === "string" && typeof output.stderr === "string") {
+            const to = message.to as "red" | "blue";
+            observations[to].set(peerObservationIdentity([message])[0], message);
+          }
+        } catch { /* Document references are still in the inbox. */ }
+      }
+    }
+  }
+  let messageSequence = resume?.peerMessages?.length || 0;
   const notifyPeer = (from: "red" | "blue", type: "evidence" | "blocked" | "result", content: string, paths: string[] = [], nodeId?: string) => {
     const to = from === "red" ? "blue" : "red";
-    const message = { id: `${goalId}:message-${++messageSequence}`, goalId, from, to, type, payload: { content, evidenceRefs: [...paths.map((path) => ({ id: path, path })), ...(nodeId ? [{ id: nodeId, nodeId }] : [])] } };
+    const message = { id: `${goalId}:${binding.generation ? `resume-${binding.generation}:` : ""}message-${++messageSequence}`, goalId, from, to, type, payload: { content, evidenceRefs: [...paths.map((path) => ({ id: path, path })), ...(nodeId ? [{ id: nodeId, nodeId }] : [])] } };
     bus.dispatch(message);
     if (type === "evidence") {
       try {
@@ -74,15 +121,17 @@ export async function runBothTracks(
     id: track,
     run: async ({ signal: branchSignal }) => {
       const previous = results[track];
+      const saved = resume?.branches?.[track];
+      if (resume && !saved?.cursor) return previous;
       const previousTokens = previous?.budget.tokensUsed || 0;
-      const previousAttempts = previous?.budget.attempts || 0;
+      const previousAttempts = saved ? 0 : previous?.budget.attempts || 0;
       const cooperationRound = rounds[track]++;
       // A runner gets all currently available observations once. Only later,
       // previously unseen observations may schedule another cooperation round.
       readObservations(track);
       const branchBudget = {
         maxDurationMs: budget.maxDurationMs === undefined ? undefined : Math.max(1, budget.maxDurationMs - (performance.now() - started)),
-        maxTokens: branchTokens === undefined ? undefined : previous ? roundAllowances[track] : index === 0 ? Math.floor(branchTokens / 2) : branchTokens - Math.floor(branchTokens / 2),
+        maxTokens: branchTokens === undefined ? undefined : previous && !saved ? roundAllowances[track] : index === 0 ? Math.floor(branchTokens / 2) : branchTokens - Math.floor(branchTokens / 2),
       };
       if (branchBudget.maxTokens === 0) { active.delete(track); return previous; }
       const branchCallbacks: PipelineCallbacks = {
@@ -116,6 +165,8 @@ export async function runBothTracks(
       try {
         results[track] = await runBranch(track, branchBudget, branchCallbacks, {
           ...(previous?.state || {}),
+          modelResume: saved?.cursor ? { version: 1, binding: { ...binding, track }, cursor: saved.cursor, context: saved.context } : undefined,
+          ...(resume ? { unknownMcpInvocations: sharedUnknown } : {}),
           cooperationRound,
           cooperationReportRoot: previous ? previous.state.cooperationReportRoot || previous.state.reportNamespace || goalId : undefined,
           reportNamespace: previous ? `${previous.state.cooperationReportRoot || previous.state.reportNamespace || goalId}:${track}:exchange-${cooperationRound}` : undefined,
@@ -166,7 +217,7 @@ export async function runBothTracks(
   // A fast blocked branch may finish before its peer obtains useful evidence.
   // Settle the active work first, then reopen only branches with new observations.
   // No agent waits for another agent to answer; no fixed round quota is needed.
-  while (!signal?.aborted && !callbacks.shouldYield?.() && performance.now() - started < (budget.maxDurationMs ?? Infinity) && sumUsage() < (branchTokens ?? Infinity)) {
+  while (!resume && !signal?.aborted && !callbacks.shouldYield?.() && performance.now() - started < (budget.maxDurationMs ?? Infinity) && sumUsage() < (branchTokens ?? Infinity)) {
     const ready = nodes.filter(node => node.id !== "join" && results[node.id as "red" | "blue"]?.runProgress?.status === "blocked" &&
       !results[node.id as "red" | "blue"]?.state.globalBlocker &&
       [...observations[node.id as "red" | "blue"].keys()].some(key => !observed[node.id as "red" | "blue"].has(key)));
@@ -192,7 +243,21 @@ export async function runBothTracks(
     : elapsedMs >= (budget.maxDurationMs ?? Infinity) || tokensUsed >= (budget.maxTokens ?? Infinity) || combined?.context.state.tokenBudgetExhausted || Object.values(results).some(ctx => ctx.runProgress?.status === "exhausted") ? "exhausted" : "blocked";
   const reason = signal?.aborted ? "用户已停止运行" : yielding ? "正在应用补充要求" : completed ? "red、blue 分别通过核验，完整目标已核验"
     : combined?.verification.reason || (["red", "blue"] as const).map((track) => `${track}: ${results[track]?.runProgress?.reason || "未运行"}`).join("；");
+  let modelResume: ModelResume | undefined;
+  if (status === "blocked" && results.red && results.blue) {
+    try {
+      const branches = Object.fromEntries((["red", "blue"] as const).map(track => {
+        const ctx = results[track]!;
+        const cursor = ctx.runProgress?.status === "blocked" ? ctx.state.modelFailureCursor : undefined;
+        return [track, { status: ctx.runProgress?.status, reason: ctx.runProgress?.reason || "", ...(cursor ? { cursor } : {}), context: snapshotContext(ctx, cursor) }];
+      })) as Record<"red" | "blue", ModelBranchSnapshot>;
+      const candidate = sanitize({ version: 1, binding, cursor: scopedComplete ? "both-verifier" : "branches", branches,
+        peerMessages: JSON.parse(JSON.stringify(bus.readHistory())) });
+      if ((!scopedComplete || combined?.context.state.modelFailureCursor === "verification") && validModelResume(candidate, binding)) modelResume = candidate;
+    } catch { /* Missing or non-data branch context fails closed. */ }
+  }
   const checkpoint = {
+    modelResume,
     target,
     objective,
     track: "both" as const,

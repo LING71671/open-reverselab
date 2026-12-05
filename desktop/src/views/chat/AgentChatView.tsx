@@ -31,7 +31,7 @@ function Output({ data }: { data: Deliverables }) {
   </div>;
 }
 export function AgentChatView() {
-  const { messages, isRunning, currentSession, records, saveEvidenceReview } = useHarness();
+  const { messages, isRunning, currentSession, records, saveEvidenceReview, canResumeGoal, resumeGoal } = useHarness();
   const bottom = useRef<HTMLDivElement>(null);
   return <div className="activity-workspace"><div className="activity-transcript">{messages.map(message => <article className="activity-message" key={message.id}><header><span>{messageLabel(message)}</span><time>{new Date(message.timestamp).toLocaleTimeString("zh-CN", { hour12: false })}</time>{message.adjustment && <span role="status">{message.adjustment.status === "pending" ? "当前步骤结束后生效" : message.adjustment.status === "applied" ? "已生效" : "未执行"}</span>}{message.isRunning && <Loader2 size={13} className="loading-spinner" />}</header>
     {message.role === "user" ? <p className="goal-objective">{message.content}</p> : <>
@@ -39,6 +39,7 @@ export function AgentChatView() {
       {message.content && <AgentBody content={message.content} />}
       {message.deliverables && <Output data={message.deliverables} />}
     </>}</article>)}{currentSession?.status === "blocked" && records[currentSession.id] &&
-      <EvidenceReviewPanel key={currentSession.id} record={records[currentSession.id]} save={result => saveEvidenceReview(currentSession.id, result)} />}
+      <section><button type="button" className="secondary-button" disabled={!canResumeGoal} onClick={() => { void resumeGoal(); }}>继续</button>
+        <EvidenceReviewPanel key={currentSession.id} record={records[currentSession.id]} save={result => saveEvidenceReview(currentSession.id, result)} /></section>}
     <div ref={bottom} /></div>{isRunning && <button className="secondary-button activity-latest" onClick={() => bottom.current?.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" })}><ArrowDown size={14} />最新进展</button>}</div>;
 }

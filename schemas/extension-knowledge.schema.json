@@ -14,9 +14,55 @@
   "$defs": {
     "text": {"type": "string", "minLength": 1},
     "strings": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+    "metadataText": {"type": "string", "minLength": 1, "pattern": "\\S"},
+    "provenance": {
+      "anyOf": [
+        {
+          "type": "array", "items": {
+            "type": "object", "required": ["source"],
+            "properties": {
+              "source": {"$ref": "#/$defs/metadataText"},
+              "locator": {"$ref": "#/$defs/metadataText"},
+              "digest": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"}
+            }
+          }
+        },
+        {
+          "type": "object", "required": ["kind", "source"],
+          "properties": {
+            "kind": {"enum": ["legacy-document"]},
+            "source": {"$ref": "#/$defs/metadataText"}
+          }
+        },
+        {
+          "type": "object", "required": ["kind", "source"],
+          "properties": {
+            "kind": {"enum": ["document-network"]},
+            "source": {"anyOf": [{"$ref": "#/$defs/metadataText"}, {"enum": [""]}]}
+          }
+        }
+      ]
+    },
+    "validation": {
+      "type": "object",
+      "anyOf": [
+        {"required": ["status"]},
+        {
+          "required": ["prerequisites", "toolMappings"],
+          "properties": {"prerequisites": {"type": "string"}, "toolMappings": {"type": "string"}}
+        }
+      ],
+      "properties": {
+        "status": {"enum": ["unverified", "validated", "rejected"]},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/metadataText"}}
+      }
+    },
     "entity": {
       "type": "object", "required": ["id", "title", "track"],
-      "properties": {"id": {"$ref": "#/$defs/text"}, "title": {"$ref": "#/$defs/text"}, "track": {"enum": ["red", "blue", "shared"]}}
+      "properties": {
+        "id": {"$ref": "#/$defs/text"}, "title": {"$ref": "#/$defs/text"}, "track": {"enum": ["red", "blue", "shared"]},
+        "provenance": {"$ref": "#/$defs/provenance"}, "validation": {"$ref": "#/$defs/validation"}
+      }
     },
     "document": {
       "allOf": [{"$ref": "#/$defs/entity"}], "required": ["path", "domain"],

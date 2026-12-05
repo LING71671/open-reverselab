@@ -77,6 +77,7 @@ function ModelPane({ active }: { active: boolean }) {
   const [result, setResult] = useState("");
   const [error, setError] = useState("");
   const [models, setModels] = useState<string[]>([]);
+  const [executionFallbackId, setExecutionFallbackId] = useState(llmService.getExecutionFallbackProviderId());
   const lastSavedModel = useRef(llmService.getModel());
   const healthTest = useRef<AbortController | null>(null);
   useEffect(() => () => healthTest.current?.abort(), []);
@@ -87,6 +88,7 @@ function ModelPane({ active }: { active: boolean }) {
     const saved = llmService.getModel(providerId);
     if (saved !== lastSavedModel.current) { setModel(saved); lastSavedModel.current = saved; }
     setModels(llmService.getCachedModels(providerId));
+    setExecutionFallbackId(llmService.getExecutionFallbackProviderId());
   }, [active]);
   const selectProvider = (id: string) => {
     const provider = providers.find(item => item.id === id);
@@ -144,6 +146,7 @@ function ModelPane({ active }: { active: boolean }) {
       setModel(lastSavedModel.current);
       setModels(llmService.getCachedModels());
       setFallbackId(llmService.getEvidenceFallbackProviderId());
+      setExecutionFallbackId(llmService.getExecutionFallbackProviderId());
     } catch { setError("无法更新本机提供商设置"); }
     finally { setPending(null); }
   };
@@ -164,6 +167,14 @@ function ModelPane({ active }: { active: boolean }) {
     <div className="settings-feedback" aria-live="polite">{error ? <p className="field-error" role="alert">{error}</p> : <p role="status">{result}</p>}</div>
     <footer className="settings-actions"><button type="button" className="secondary-button" onClick={() => pending === "test" ? healthTest.current?.abort() : void request("test")} disabled={pending !== null && pending !== "test"}>{pending === "test" && <Loader2 size={14} className="loading-spinner" />}{pending === "test" ? "取消连接测试" : "保存并测试"}</button><button className="primary-button" type="submit" disabled={Boolean(pending)}>保存</button></footer>
     </form>
+    <label>执行备用提供商<Select label="执行备用提供商" value={executionFallbackId || "none"} disabled={Boolean(pending)} options={[{ value: "none", label: "无" }, ...providers.filter(p => p.id !== llmService.getActiveProviderId()).map(p => ({ value: p.id, label: p.name }))]} onChange={value => {
+      const id = value === "none" ? "" : value;
+      try {
+        llmService.setExecutionFallbackProviderId(id);
+        setExecutionFallbackId(id);
+      } catch (error) { setError(error instanceof Error ? error.message : "保存失败"); }
+    }} /></label>
+    <small>Goal 规划或独立核验遇到临时故障（如 502、限流或断连）时，将把当前请求上下文发送给该备用提供商。</small>
     <label>证据复核备用提供商<Select label="证据复核备用提供商" value={fallbackId || "none"} disabled={Boolean(pending)} options={[{ value: "none", label: "无" }, ...providers.filter(p => p.id !== llmService.getActiveProviderId()).map(p => ({ value: p.id, label: p.name }))]} onChange={value => {
       const id = value === "none" ? "" : value;
       try {

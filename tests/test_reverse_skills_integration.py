@@ -14,6 +14,17 @@ from reverselab_mcp.errors import ToolError  # noqa: E402
 from reverselab_mcp.tools import analysis_notes, kb, web_ctf  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolated_kb(monkeypatch, tmp_path, migrated_kb_root):
+    monkeypatch.setenv("REVERSELAB_EXTENSIONS_DIR", str(tmp_path / "empty-extensions"))
+    # Keep production modules importable when only the KB data root is replaced.
+    monkeypatch.syspath_prepend(str(ROOT / "scripts" / "misc"))
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", migrated_kb_root)
+    monkeypatch.setattr(kb, "REVERSE_ROOT", migrated_kb_root)
+    for board in kb.KB_ROOTS:
+        monkeypatch.setitem(kb.KB_ROOTS, board, migrated_kb_root / "kb" / board / "techniques")
+
+
 def test_apk_jni_route_references_existing_technique():
     result = web_ctf.kb_router("JNI_OnLoad RegisterNatives native method", board="apk-reverse")
 

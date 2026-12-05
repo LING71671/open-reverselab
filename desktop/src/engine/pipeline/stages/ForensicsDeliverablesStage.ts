@@ -6,6 +6,8 @@ import { classifyFailure } from "../../../services/health/healthMonitor";
 import { parseActionPlan, executeActionPlan, type AnalysisAction } from "../actionPlan";
 import { fingerprint, observationIdentity, targetVersion } from "../observationIdentity";
 import { HealthFault } from "../../../core/contracts/health";
+import { executionBundle } from "../modelResume";
+import { recordKnowledgeEvidence } from "../knowledgeRuntime";
 import type { ClassifiedFailure } from "../../../core/contracts/health";
 
 export function normalizeFailure(value: string): string {
@@ -23,57 +25,73 @@ export class ForensicsDeliverablesStage implements PipelineStage {
 
   async execute(ctx: PipelineContext, callbacks: PipelineCallbacks): Promise<void> {
     const startTime = Date.now();
-    const fullContent: string = ctx.state.fullContent || "";
-    let script = fullContent.match(/```python\s*([\s\S]*?)\s*```/i)?.[1]?.trim() || "";
-    let actions: AnalysisAction[] | undefined;
-    let planError = "";
-    try { actions = parseActionPlan(fullContent); } catch (error) { planError = error instanceof Error ? error.message : String(error); }
-    const parsedPlan = parseAcceptancePlan(fullContent, ctx);
-    ctx.state.acceptancePlan ||= parsedPlan;
-    const canonicalScript = script.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim() && !line.trim().startsWith("#")).join("\n");
-    const executedScripts: string[] = ctx.state.executedScripts || [];
-    const actionFingerprint = await fingerprint({ target: ctx.target, targetVersion: targetVersion(ctx), script: canonicalScript });
-    let executionOutput: PythonExecResult | undefined;
+    const resumed = ctx.state.resumeVerification ? ctx.state.modelExecutionBundle : undefined;
+    ctx.state.resumeVerification = false;
+    const fullContent: string = resumed?.summary ?? ctx.state.fullContent ?? "";
+    ctx.state.fullContent = fullContent;
+    let script: string = resumed?.script ?? fullContent.match(/```python\s*([\s\S]*?)\s*```/i)?.[1]?.trim() ?? "";
+    let executionOutput: PythonExecResult | undefined = resumed?.output;
     let executionFailure: ClassifiedFailure | undefined;
-    let blockedReason = planError;
-    ctx.state.verificationParentIds = undefined;
-    ctx.state.executionEvidence = undefined;
-    ctx.state.actionObservationIdentity = undefined;
-    ctx.state.verificationProgram = undefined;
-    if (planError) { /* Reject invalid dependencies before starting any action. */ }
-    else if (!ctx.state.builtinHash && !ctx.state.acceptancePlan) blockedReason = "执行前缺少与原目标绑定的验收条件";
-    else if (actions) {
-      executionOutput = await executeActionPlan(actions, ctx, callbacks);
-      script = ctx.state.executedPlanScript;
-      if (!executionOutput.success) blockedReason = executionOutput.stderr || "部分观察动作未完成";
-    }
-    else if (!script) blockedReason = "模型未提供可执行的取证脚本";
-    else if ((ctx.state.executedActionFingerprints || []).includes(actionFingerprint)) blockedReason = "已阻止重复执行相同脚本与目标版本";
-    else if (ctx.signal?.aborted || performance.now() >= ctx.budget.monotonicDeadline) blockedReason = "执行前时间预算已耗尽或任务已取消";
-    else {
-      ctx.state.executedScripts = [...executedScripts, canonicalScript];
-      ctx.state.executedActionFingerprints = [...(ctx.state.executedActionFingerprints || []), actionFingerprint];
-      callbacks.onToolCall?.({ id: actionFingerprint, tool: "python", title: "执行观察", status: "running" });
-      callbacks.onHealthEvent?.({ eventId: `${ctx.sessionId}:exec-start:${ctx.budget.attempts}`, goalId: ctx.sessionId, layer: "tool", status: "running", timestamp: Date.now(), branchId: ctx.track, nodeId: actionFingerprint });
-      try {
-        const output: PythonExecResult = ctx.state.executeAction
-          ? await ctx.state.executeAction(actionFingerprint, script)
-          : await nativeBridge.execPython(script, { timeoutMs: ctx.budget.monotonicDeadline - performance.now(), executionId: `${ctx.sessionId}:${actionFingerprint}`, signal: ctx.signal });
-        executionOutput = output;
-        ctx.state.actionResults = { ...(ctx.state.actionResults || {}), [actionFingerprint]: output };
-        if (!output.success) blockedReason = output.stderr || "取证脚本执行失败";
-        else if (!output.stdout.trim()) blockedReason = "取证脚本未返回可核查输出";
-      } catch (error) {
-        if (error instanceof HealthFault && error.code === "TOOL_UNAVAILABLE") ctx.state.globalBlocker = true;
-        executionFailure = classifyFailure(error, "tool");
-        blockedReason = error instanceof Error ? error.message : String(error);
-        executionOutput = { success: false, stdout: "", stderr: blockedReason };
+    let blockedReason = "";
+    if (!resumed) {
+      ctx.state.modelExecutionBundle = undefined;
+      let actions: AnalysisAction[] | undefined;
+      let planError = "";
+      try { actions = parseActionPlan(fullContent); } catch (error) { planError = error instanceof Error ? error.message : String(error); }
+      const parsedPlan = parseAcceptancePlan(fullContent, ctx);
+      ctx.state.acceptancePlan ||= parsedPlan;
+      const canonicalScript = script.split("\n").map((line) => line.trimEnd()).filter((line) => line.trim() && !line.trim().startsWith("#")).join("\n");
+      const executedScripts: string[] = ctx.state.executedScripts || [];
+      const actionFingerprint = await fingerprint({ target: ctx.target, targetVersion: targetVersion(ctx), script: canonicalScript });
+      blockedReason = planError;
+      ctx.state.verificationParentIds = undefined;
+      ctx.state.executionEvidence = undefined;
+      ctx.state.actionObservationIdentity = undefined;
+      ctx.state.verificationProgram = undefined;
+      if (planError) { /* Reject invalid dependencies before starting any action. */ }
+      else if (!ctx.state.builtinHash && !ctx.state.acceptancePlan) blockedReason = "执行前缺少与原目标绑定的验收条件";
+      else if (actions) {
+        executionOutput = await executeActionPlan(actions, ctx, callbacks);
+        script = ctx.state.executedPlanScript;
+        if (!executionOutput.success) blockedReason = executionOutput.stderr || "部分观察动作未完成";
       }
-      callbacks.onToolCall?.({ id: actionFingerprint, tool: "python", title: "执行观察", status: executionOutput?.success ? "done" : "failed", detail: blockedReason, output: executionOutput, durationMs: Date.now() - startTime });
-      const failure = executionOutput?.success ? undefined : executionFailure || classifyFailure(blockedReason, "tool");
-      callbacks.onHealthEvent?.({ eventId: `${ctx.sessionId}:exec-end:${ctx.budget.attempts}`, goalId: ctx.sessionId,
-        ...failure, layer: "tool", status: executionOutput?.success ? "healthy" : failure?.code === "USER_CANCELLED" ? "cancelled" : "failed",
-        timestamp: Date.now(), branchId: ctx.track, nodeId: actionFingerprint, durationMs: Date.now() - startTime });
+      else if (!script) blockedReason = "模型未提供可执行的取证脚本";
+      else if ((ctx.state.executedActionFingerprints || []).includes(actionFingerprint)) blockedReason = "已阻止重复执行相同脚本与目标版本";
+      else if (ctx.signal?.aborted || performance.now() >= ctx.budget.monotonicDeadline) blockedReason = "执行前时间预算已耗尽或任务已取消";
+      else {
+        ctx.state.executedScripts = [...executedScripts, canonicalScript];
+        ctx.state.executedActionFingerprints = [...(ctx.state.executedActionFingerprints || []), actionFingerprint];
+        callbacks.onToolCall?.({ id: actionFingerprint, tool: "python", title: "执行观察", status: "running" });
+        callbacks.onHealthEvent?.({ eventId: `${ctx.sessionId}:exec-start:${ctx.budget.attempts}`, goalId: ctx.sessionId, layer: "tool", status: "running", timestamp: Date.now(), branchId: ctx.track, nodeId: actionFingerprint });
+        try {
+          const output: PythonExecResult = ctx.state.executeAction
+            ? await ctx.state.executeAction(actionFingerprint, script)
+            : await nativeBridge.execPython(script, { timeoutMs: ctx.budget.monotonicDeadline - performance.now(), executionId: `${ctx.sessionId}:${actionFingerprint}`, signal: ctx.signal });
+          executionOutput = output;
+          ctx.state.actionResults = { ...(ctx.state.actionResults || {}), [actionFingerprint]: output };
+          recordKnowledgeEvidence(ctx, output, actionFingerprint);
+          if (!output.success) blockedReason = output.stderr || "取证脚本执行失败";
+          else if (!output.stdout.trim()) blockedReason = "取证脚本未返回可核查输出";
+        } catch (error) {
+          if (error instanceof HealthFault && error.code === "TOOL_UNAVAILABLE") ctx.state.globalBlocker = true;
+          executionFailure = classifyFailure(error, "tool");
+          blockedReason = error instanceof Error ? error.message : String(error);
+          executionOutput = { success: false, stdout: "", stderr: blockedReason };
+        }
+        callbacks.onToolCall?.({ id: actionFingerprint, tool: "python", title: "执行观察", status: executionOutput?.success ? "done" : "failed", detail: blockedReason, output: executionOutput, durationMs: Date.now() - startTime });
+        const failure = executionOutput?.success ? undefined : executionFailure || classifyFailure(blockedReason, "tool");
+        callbacks.onHealthEvent?.({ eventId: `${ctx.sessionId}:exec-end:${ctx.budget.attempts}`, goalId: ctx.sessionId,
+          ...failure, layer: "tool", status: executionOutput?.success ? "healthy" : failure?.code === "USER_CANCELLED" ? "cancelled" : "failed",
+          timestamp: Date.now(), branchId: ctx.track, nodeId: actionFingerprint, durationMs: Date.now() - startTime });
+      }
+    }
+    // Capture successful execution before verification can fail; resumed verification never replays tools.
+    ctx.state.lastExecutionOutput = executionOutput;
+    if (!blockedReason && executionOutput?.success && executionOutput.stdout.trim()) {
+      ctx.state.modelExecutionBundle = executionBundle(ctx, { ...executionOutput, success: true }, script);
+      ctx.state.executionEvidence = ctx.state.modelExecutionBundle.evidence;
+      ctx.deliverables = { summary: fullContent, script, executionOutput };
+      callbacks.onDeliverables?.(ctx.deliverables);
     }
     if (callbacks.shouldYield?.()) {
       ctx.state.lastExecutionOutput = executionOutput;

@@ -204,6 +204,32 @@ def validate_knowledge(manifest: dict, data: dict, payload: dict, dependencies: 
             for optional_list in ("aliases", "mcp_tools"):
                 if optional_list in item:
                     require(strings(item[optional_list]), f"{optional_list} must be strings")
+            # Author-declared KB metadata, not runtime evidence or installation source.
+            if "provenance" in item:
+                provenance = item["provenance"]
+                if isinstance(provenance, dict):
+                    # Published v1 migration metadata is retained, not upgraded.
+                    require(provenance.get("kind") in ("legacy-document", "document-network"), "Unsupported legacy entity provenance kind")
+                    source = provenance.get("source")
+                    require(string(source) or (provenance["kind"] == "document-network" and source == ""), "Invalid legacy entity provenance source")
+                else:
+                    require(isinstance(provenance, list), "Entity provenance must be an array or supported legacy object")
+                    for entry in provenance:
+                        require(isinstance(entry, dict), "Entity provenance entry must be an object")
+                        require(string(entry.get("source")), "Entity provenance source must be a nonempty string")
+                        if "locator" in entry:
+                            require(string(entry["locator"]), "Entity provenance locator must be a nonempty string")
+                        if "digest" in entry:
+                            require(isinstance(entry["digest"], str) and re.fullmatch(r"[0-9a-fA-F]{64}", entry["digest"]) is not None, "Entity provenance digest must be SHA256 hex")
+            if "validation" in item:
+                validation = item["validation"]
+                require(isinstance(validation, dict), "Entity validation must be an object")
+                if "status" in validation:
+                    require(validation["status"] in ("unverified", "validated", "rejected"), "Invalid entity validation status")
+                else:
+                    require(all(isinstance(validation.get(field), str) for field in ("prerequisites", "toolMappings")), "Legacy entity validation requires string prerequisites and toolMappings")
+                if "evidence" in validation:
+                    require(strings(validation["evidence"]), "Entity validation evidence must be nonempty strings")
             groups[group][item_id] = item
 
     def reference(ref: object, group: str) -> None:
@@ -316,7 +342,7 @@ def evaluate_condition(condition: dict, evidence: dict) -> bool | None:
         state = evidence.get(condition["evidence"])
         if isinstance(state, dict):
             state = state.get("state", state.get("status"))
-        return None if state is None or state == "unknown" else state == condition["state"]
+        return None if state not in ("observed", "absent", "unobservable") else state == condition["state"]
     if "not" in condition:
         value = evaluate_condition(condition["not"], evidence)
         return None if value is None else not value

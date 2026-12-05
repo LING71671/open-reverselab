@@ -43,8 +43,65 @@ export interface RunProgress extends RunBudget {
     blockedReasons: string[];
     knowledgePins?: KnowledgePin[];
     unknownMcpInvocations?: string[];
+    modelResume?: ModelResume;
     mcpSnapshot?: Array<{ connectionId: string; schemaHash: string; protocolVersion?: string; lastChecked?: string }>;
   };
+}
+
+export type ResumeJson = null | boolean | number | string | ResumeJson[] | { [key: string]: ResumeJson };
+export interface ModelResumeBinding {
+  workspace: string;
+  goalId: string;
+  target: string;
+  originalObjective: string;
+  objective: string;
+  track: SecurityTrack;
+  revision: number;
+  generation: number;
+}
+export type ModelCursor = "planning" | "verification";
+export interface ModelExecutionBundle {
+  output: { success: true; stdout: string; stderr: string; executionTimeMs?: number };
+  script: string;
+  summary: string;
+  evidence: Record<string, string>;
+  verificationProgram?: ResumeJson;
+  parentIds: string[];
+}
+/** Only named observation/context fields may cross the persistence boundary. */
+export type ModelResumeStateKey = "knowledgePins" | "knowledgeSnapshot" | "kbCatalog" | "knowledgeGraph" | "kbDocuments" | "knowledgeError"
+  | "attemptedKbPaths" | "preferredKbPaths" | "routeHistory" | "executedActionFingerprints" | "executedScripts"
+  | "unknownMcpInvocations" | "mcpSnapshot" | "mcpObservations" | "actionResults" | "actionExecutions"
+  | "actionObservationIdentity" | "acceptancePlan" | "currentHypothesis" | "nextHypothesis" | "lastExecutionOutput"
+  | "lastStepId" | "verificationScope" | "builtinHash" | "peerEvidence" | "reportNamespace" | "cooperationReportRoot"
+  | "knowledgeEvidence" | "knowledgeMethods" | "actionResultSources";
+export interface ModelContextSnapshot {
+  track: "red" | "blue";
+  attempts: number;
+  history: Array<{ role: string; content: string }>;
+  triage?: ResumeJson;
+  kbRouting?: ResumeJson;
+  discoveredSamples?: ResumeJson;
+  resolvedBinary?: string;
+  containerDirectory?: string;
+  state: Partial<Record<ModelResumeStateKey, ResumeJson>>;
+  execution?: ModelExecutionBundle;
+  deliverables?: ResumeJson;
+  summary: string;
+}
+export interface ModelBranchSnapshot {
+  status: "completed" | "blocked";
+  reason: string;
+  cursor?: ModelCursor;
+  context: ModelContextSnapshot;
+}
+export interface ModelResume {
+  version: 1;
+  binding: ModelResumeBinding;
+  cursor: ModelCursor | "branches" | "both-verifier";
+  context?: ModelContextSnapshot;
+  branches?: Record<"red" | "blue", ModelBranchSnapshot>;
+  peerMessages?: ResumeJson[];
 }
 
 export interface PipelineBudget extends RunBudget {

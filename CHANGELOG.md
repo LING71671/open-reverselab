@@ -4,7 +4,20 @@
 
 Notable changes to Open ReverseLab.
 
-## [2.0.0-beta4] - Unreleased
+## [2.0.0-beta5] - 2026-12-05
+
+- Goals can use an explicitly selected backup model provider, with separate credentials and per-provider Retry-After cooldowns. Thanks to zooqueen for #32.
+- Model-blocked Goals can continue from a persisted planning or verification boundary using current model settings. Successful tools and completed peer branches are not replayed; persistence, cancellation, and accumulated budgets guard continuation (#29).
+- Knowledge-bound actions check method prerequisites, conditions, evidence states, and discovered tools before dispatch. Observations retain provenance and conflicts; version-bound successful outputs can be reused without repeating tools (#24).
+- Knowledge schema metadata and website indexes use the validated v1 package contract. Legacy Markdown/index migration remains covered separately from synthetic cross-domain and defense-composition regressions.
+- Added regression coverage for per-probe exit codes, output assertions, argument overrides, large output, and normalized markers (#33).
+
+### Validation scope
+
+- Automated regression tests use synthetic targets and model/tool adapters. Live provider behavior, BLA/REA benchmarks, and installed-version upgrade acceptance are separate evaluations.
+- The new provider and continuation controls have not completed interactive browser acceptance because the test browser's visible viewport was unavailable.
+
+## [2.0.0-beta4] - 2026-12-03
 
 - Windows encrypts model keys and proxy passwords with the current user's DPAPI and migrates older settings on startup.
 - Closing the window saves work across open workspaces and stops active tasks. Goal history retains partial observations and usage when a run stops. Reports display the recorded verification status.

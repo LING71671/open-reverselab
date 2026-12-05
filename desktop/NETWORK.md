@@ -30,9 +30,15 @@ Use the final API endpoint URL in Settings. Native requests follow same-origin r
 
 While the application remains open, planning and independent verification retain their Goal context during temporary connection failures. The current card shows a reconnect message and stays active. Requests retry after 2, 4, 8, 16, then 30 seconds, with no retry-count limit; a provider's `Retry-After` is respected. An offline event interrupts a stalled request, and an online event wakes the connection wait. Known offline periods do not send model requests.
 
-An interrupted response is regenerated from the same request context. Partial plans are replaced, and only a completed response can proceed to execution. Verification retries retain the existing tool evidence and do not execute Python or MCP actions again. Authentication, quota, invalid-input, and proxy-configuration failures stop with their actual error.
+An interrupted response is regenerated from the same request context. Partial plans are replaced, and only a completed response can proceed to execution. Verification retries retain the existing tool evidence and do not execute Python or MCP actions again. Model settings also let you select an optional execution backup provider (default: none). When a temporary service or network failure hits the active provider, the same planning or verification request fails over to that backup provider using its own endpoint, credentials, and model; if the backup is not configured, is revoked mid-run, or also fails transiently, normal backoff retries continue. Each provider retains its own `Retry-After` cooldown; switching providers or revoking a backup cannot shorten it. Authentication, quota, invalid-input, and proxy-configuration failures stop with their actual error.
 
 Stopping cancels the active request or wait. Revised requirements end the wait and return control to the existing Goal revision flow. Explicit time and token budgets still apply; repeated requests retain their usage, estimated when the provider did not report it. Reconnection does not restore live execution after closing the application.
+
+### Continuing a blocked Goal
+
+If a model request stops with a non-retryable error, **继续** (Continue) becomes available when a valid model-stage checkpoint was saved. Correct the model settings, then continue the same Goal from its failed planning or verification request. Continuation uses the current provider settings; verification reuses saved tool output without replaying Python or MCP actions, and completed red/blue branches are not rerun.
+
+The checkpoint remains available after reopening the workspace. It is bound to the original Goal, workspace, target, track, and objective revision; old or incompatible records cannot restart through this control. Continuing first persists invalidation of the old checkpoint, then dispatches once. A failed save prevents dispatch. Active runtime and token usage accumulate across attempts, excluding time spent blocked. Cancellation, exhausted budgets, ordinary tool failures, and failed evidence checks do not create model continuations. MCP calls with unknown outcomes remain ineligible for automatic replay.
 
 ### Reviewing saved evidence
 

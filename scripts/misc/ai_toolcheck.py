@@ -296,7 +296,9 @@ def _kill_tree(proc: subprocess.Popen) -> str:
 
 
 def _probe_output(sink: TextIO, required: str, rejected: str) -> tuple[str, str]:
-    """Match the entire merged stream while retaining only a bounded diagnostic tail."""
+    """Match whitespace-normalized markers over the stream, keeping a bounded diagnostic tail."""
+    required = re.sub(r"\s+", " ", required).strip()
+    rejected = re.sub(r"\s+", " ", rejected).strip()
     tail = overlap = ""
     found = not required
     forbidden = False
@@ -334,8 +336,8 @@ def check_command(tool: dict[str, Any], probe: dict[str, Any]) -> dict[str, Any]
     for field in ("output_contains", "output_not_contains"):
         if not isinstance(probe.get(field, ""), str):
             return invalid(field)
-    required = " ".join(probe.get("output_contains", "").split())
-    rejected = " ".join(probe.get("output_not_contains", "").split())
+    required = probe.get("output_contains", "")
+    rejected = probe.get("output_not_contains", "")
     try:
         timeout = int(probe.get("timeout_ms") or 10000) / 1000.0
     except (ValueError, TypeError, OverflowError):

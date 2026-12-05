@@ -14,6 +14,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import extension_protocol as protocol
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
@@ -61,47 +65,40 @@ def _get_frontmatter_field(text: str, field: str) -> str:
     return ""
 
 
-def collect_articles(*, networks: bool = False) -> list[dict]:
-    """收集所有技术文章的基本信息。"""
+def collect_articles(*, networks: bool = False, require_contract: bool = False) -> list[dict]:
+    root = ROOT / "kb"
+    declared = (root / protocol.MANIFEST).exists()
+    if require_contract and not declared:
+        raise ValueError("Knowledge publication requires a versioned manifest")
+    if declared:
+        payload, archive = protocol.load(root)
+        manifest = protocol.validate(payload, archive)
+        protocol.require(manifest["kind"] == "knowledge", "Publication requires a knowledge pack")
+        documents = protocol.object_json(payload[manifest["knowledge"]], manifest["knowledge"])["documents"]
+    else:
+        documents = [{"path": path.relative_to(root).as_posix(), "track": layer, "domain": board}
+                     for layer in LAYERS for board in BOARDS
+                     for path in sorted((root / layer / board / "techniques").rglob("*.md"))]
     articles = []
-    for layer, board in ((layer, board) for layer in LAYERS for board in BOARDS):
-        root = ROOT / "kb" / layer / board / "techniques"
-        if not root.exists():
+    for document in documents:
+        path = root / document["path"]
+        name = path.name.lower()
+        if name == "readme.md" or (name in ("attack-network.md", "defense-network.md")) != networks:
             continue
-        for path in sorted(root.rglob("*.md")):
-            name = path.name.lower()
-            if name == "readme.md" or (name in ("attack-network.md", "defense-network.md")) != networks:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            title = _get_frontmatter_field(text, "title")
-            title_en = _get_frontmatter_field(text, "title_en")
-            summary = _get_frontmatter_field(text, "summary")
-            summary_en = _get_frontmatter_field(text, "summary_en")
-
-            # 如果没有 frontmatter，从正文提取
-            if not title:
-                body = _strip_frontmatter(text)
-                for line in body.splitlines():
-                    if line.startswith("# ") and not title:
-                        title = line[2:].strip()
-                        break
-
-            rel = path.relative_to(root).as_posix()
-            slug = rel.replace(".md", "")
-            url = f"{SITE_URL}kb/{layer}/{board}/techniques/{slug}.html"
-
-            articles.append({
-                "board": board,
-                "track": layer,
-                "board_name": BOARD_NAMES.get(board, board),
-                "title": title or path.stem,
-                "title_en": title_en or "",
-                "summary": summary or "",
-                "summary_en": summary_en or "",
-                "url": url,
-                "github_url": f"https://github.com/LING71671/open-reverselab/blob/main/kb/{layer}/{board}/techniques/{rel}",
-                "path": str(path),
-            })
+        text = payload[document["path"]].decode("utf-8") if declared else path.read_text(encoding="utf-8")
+        title = document.get("title") or _get_frontmatter_field(text, "title")
+        if not title:
+            title = next((line[2:].strip() for line in _strip_frontmatter(text).splitlines() if line.startswith("# ")), path.stem)
+        relative = path.relative_to(ROOT).as_posix()
+        board = document["domain"]
+        articles.append({
+            "board": board, "track": document["track"], "board_name": BOARD_NAMES.get(board, board),
+            "title": title, "title_en": _get_frontmatter_field(text, "title_en"),
+            "summary": _get_frontmatter_field(text, "summary"), "summary_en": _get_frontmatter_field(text, "summary_en"),
+            "url": SITE_URL + Path(relative).with_suffix(".html").as_posix(),
+            "github_url": "https://github.com/LING71671/open-reverselab/blob/main/" + relative,
+            "path": str(path), "content": text,
+        })
     return articles
 
 
@@ -133,7 +130,7 @@ def generate_llms_txt(articles: list[dict], networks: list[dict] | None = None) 
     for a in articles:
         by_board[a["board"]].append(a)
 
-    for board in ["ctf-website", "apk-reverse", "pe-reverse", "general", "windows"]:
+    for board in dict.fromkeys([*BOARDS, *sorted(by_board)]):
         items = by_board.get(board, [])
         if not items:
             continue
@@ -174,14 +171,10 @@ def generate_llms_full(articles: list[dict]) -> str:
             lines.append(f"> {a['summary']}")
         lines.append("")
 
-        # 读文章正文
-        try:
-            text = Path(a["path"]).read_text(encoding="utf-8", errors="replace")
-            body = _strip_frontmatter(text)
-            body = "\n".join(line.rstrip() for line in body.splitlines())
-            lines.append(body)
-        except Exception:
-            lines.append(f"[Error reading file: {a['path']}]")
+        text = a["content"] if "content" in a else Path(a["path"]).read_text(encoding="utf-8")
+        body = _strip_frontmatter(text)
+        body = "\n".join(line.rstrip() for line in body.splitlines())
+        lines.append(body)
         lines.append("")
         lines.append("")
 
@@ -196,7 +189,8 @@ def main() -> int:
     output = args.output
     output.mkdir(parents=True, exist_ok=True)
 
-    articles = collect_articles()
+    articles = collect_articles(require_contract=True)
+    networks = collect_articles(networks=True, require_contract=True)
     if not articles:
         print("No articles found!")
         return 1
@@ -215,12 +209,12 @@ def main() -> int:
         return 0 if ok else 1
 
     # 生成 llms.txt
-    llms_content = generate_llms_txt(articles, collect_articles(networks=True))
+    llms_content = generate_llms_txt(articles, networks)
     (output / "llms.txt").write_text(llms_content, encoding="utf-8")
     print(f"  ✓ {output / 'llms.txt'} ({len(llms_content)} chars)")
 
     # 生成 llms-full.txt
-    full_content = generate_llms_full(collect_articles(networks=True) + articles)
+    full_content = generate_llms_full(networks + articles)
     (output / "llms-full.txt").write_text(full_content, encoding="utf-8")
     print(f"  ✓ {output / 'llms-full.txt'} ({len(full_content)} chars)")
 

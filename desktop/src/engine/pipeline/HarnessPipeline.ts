@@ -18,7 +18,8 @@ import { llmService } from "../../services/llm/llmService";
 import { classifyFailure } from "../../services/health/healthMonitor";
 import type { HealthLayer, HealthStatus, ClassifiedFailure } from "../../core/contracts/health";
 import { nativeBridge, type KbTechnique } from "../../services/native/nativeBridge";
-import type { KnowledgePin } from "../../core/contracts/pipeline";
+import type { KnowledgePin, ModelResume } from "../../core/contracts/pipeline";
+import { captureModelResume, redactContinuation, restoreContext, validModelResume } from "./modelResume";
 
 async function readInitialKnowledge<T>(request: Record<string, unknown>, signal: AbortSignal, deadline: number) {
   signal.throwIfAborted();
@@ -107,11 +108,28 @@ export class HarnessPipeline {
         (budget.maxTokens !== undefined && (!Number.isSafeInteger(budget.maxTokens) || budget.maxTokens <= 0))) {
       throw new Error("Optional run limits must be positive; tokens must be an integer");
     }
+    const resumeBinding = initialState.resumeBinding || { workspace: initialState.workspaceRoot || "", goalId: sessionId, target, objective: prompt, originalObjective: prompt, track, revision: 0, generation: 0 };
+    const resume: ModelResume | undefined = initialState.modelResume;
+    if (resume && (resumeBinding.target !== target || resumeBinding.objective !== prompt || resumeBinding.track !== track ||
+        resumeBinding.workspace !== (initialState.workspaceRoot || "") ||
+        (resumeBinding.goalId !== sessionId && !(initialState.verificationScope === track && sessionId === `${resumeBinding.goalId}:${track}${initialState.cooperationRound ? `:exchange-${initialState.cooperationRound}` : ""}`)) ||
+        !validModelResume(resume, resumeBinding))) throw new Error("无效的模型续跑快照");
+    const resumeIndex = resume && track !== "both" ? this.stages.findIndex(stage => stage.enabled && stage.id === (resume.cursor === "planning" ? "llm-stream" : "forensics-deliverables")) : 0;
+    if (resumeIndex < 0) throw new Error("续跑模型阶段不可用");
     const startedAt = Date.now();
     const startedMonotonic = performance.now();
+    const executionFallback = initialState.modelSnapshot ? undefined : llmService.getExecutionFallback();
     const modelSnapshot = initialState.modelSnapshot || {
       model: llmService.getModel(),
       provider: { id: llmService.getActiveProviderId(), name: llmService.getActiveProvider()?.name || "Custom", baseUrl: llmService.getBaseUrl(), apiKey: llmService.getApiKey() },
+      ...(executionFallback ? {
+        fallback: executionFallback,
+        fallbackGuard: () => {
+          const current = llmService.getExecutionFallback();
+          return current?.provider.id === executionFallback.provider.id && current?.provider.baseUrl === executionFallback.provider.baseUrl &&
+            current?.provider.apiKey === executionFallback.provider.apiKey && current?.model === executionFallback.model;
+        },
+      } : {}),
     };
     initialState = { ...initialState, unknownMcpInvocations: initialState.unknownMcpInvocations || [], mcpInFlight: initialState.mcpInFlight || new Map() };
     const controller = new AbortController();
@@ -136,8 +154,17 @@ export class HarnessPipeline {
       signal: controller.signal,
       budget: { maxDurationMs, maxTokens, startedAt, deadline: startedAt + maxDurationMs, monotonicDeadline: startedMonotonic + maxDurationMs, tokensUsed: 0, usageEstimated: false, attempts: 0 },
       diagnostics: {},
-      state: { ...initialState, modelSnapshot },
+      state: { ...initialState, modelSnapshot, resumeBinding, modelResume: undefined, blockedModelResume: undefined, modelFailureCursor: undefined },
     };
+    if (resume?.context) {
+      restoreContext(ctx, resume.context, resume.cursor as "planning" | "verification");
+      // Preserve the shared ledger identity so neither branch replays unknown side effects.
+      for (const identity of ctx.state.unknownMcpInvocations) if (!initialState.unknownMcpInvocations.includes(identity)) initialState.unknownMcpInvocations.push(identity);
+      ctx.state.unknownMcpInvocations = initialState.unknownMcpInvocations;
+    }
+    const sanitizeResume = (value: ModelResume) => redactContinuation(value, [
+      ...llmService.getProviders().map(provider => provider.apiKey || ""), modelSnapshot.provider?.apiKey || "", modelSnapshot.fallback?.provider.apiKey || "",
+    ]);
     let healthSequence = 0;
     const health = (layer: HealthLayer, status: Exclude<HealthStatus, "unknown">, nodeId: string, failure?: ClassifiedFailure) => {
       if (status !== "running" && controller.signal.aborted) {
@@ -180,6 +207,7 @@ export class HarnessPipeline {
           knowledgePins: ctx.state.knowledgePins,
           unknownMcpInvocations: ctx.state.unknownMcpInvocations,
           mcpSnapshot: ctx.state.mcpSnapshot,
+          modelResume: status === "blocked" ? ctx.state.blockedModelResume : undefined,
         },
       };
       callbacks.onRunProgress?.(ctx.runProgress);
@@ -218,7 +246,7 @@ export class HarnessPipeline {
       return true;
     };
     try {
-    if (!ctx.state.knowledgeSnapshot && kbStageIndex >= 0 && !stopReason()) {
+    if (!resume && !ctx.state.knowledgeSnapshot && kbStageIndex >= 0 && !stopReason()) {
       const preparation = new AbortController();
       const forwardStop = () => preparation.abort(controller.signal.reason);
       controller.signal.addEventListener("abort", forwardStop, { once: true });
@@ -247,13 +275,13 @@ export class HarnessPipeline {
     }
     if (track === "both") {
       return await runBothTracks(target, prompt, budget, callbacks, signal,
-        (branch, branchBudget, branchCallbacks, state, branchSignal) => this.run(target, prompt, history, branchCallbacks, branchSignal, `${sessionId}:${branch}${state.cooperationRound ? `:exchange-${state.cooperationRound}` : ""}`, branch, branchBudget, { ...ctx.state, ...state, reportNamespace: state.reportNamespace || initialState.reportNamespace, modelSnapshot }), sessionId, startedMonotonic);
+        (branch, branchBudget, branchCallbacks, state, branchSignal) => this.run(target, prompt, history, branchCallbacks, branchSignal, `${sessionId}:${branch}${state.cooperationRound ? `:exchange-${state.cooperationRound}` : ""}`, branch, branchBudget, { ...ctx.state, ...state, resumeBinding: { ...resumeBinding, track: branch }, reportNamespace: state.reportNamespace || initialState.reportNamespace, modelSnapshot }), sessionId, startedMonotonic, resume, resumeBinding, sanitizeResume, modelSnapshot);
     }
     signal?.addEventListener("abort", reportStop, { once: true });
     usageTimer = callbacks.onRunProgress ? setInterval(() => reportUsage(false), 1000) : undefined;
     progress("running");
     health("goal", "running", "goal");
-    for (let stageIndex = 0; stageIndex < this.stages.length; stageIndex++) {
+    for (let stageIndex = resumeIndex; stageIndex < this.stages.length; stageIndex++) {
       if (yieldForAdjustment()) break;
       const stage = this.stages[stageIndex];
       const layer: HealthLayer = stage.category === "llm" ? ctx.state.builtinHash ? "tool" : "model" : stage.category === "kb" ? "agent" : stage.category === "forensics" ? "agent" : "tool";
@@ -363,6 +391,12 @@ export class HarnessPipeline {
         }
         // If LLM or vital stage throws abort, stop further pipeline execution
         const reason = stopReason();
+        if (!reason && !controller.signal.aborted && !ctx.state.tokenBudgetExhausted && ctx.state.modelFailureCursor) {
+          try {
+            const saved = sanitizeResume(captureModelResume(ctx, ctx.state.modelFailureCursor));
+            if (validModelResume(saved, resumeBinding)) ctx.state.blockedModelResume = saved;
+          } catch { /* Non-data context is deliberately not resumable. */ }
+        }
         progress(signal?.aborted ? "cancelled" : reason || ctx.state.tokenBudgetExhausted ? "exhausted" : "blocked",
           reason || err.message || String(err));
         break;

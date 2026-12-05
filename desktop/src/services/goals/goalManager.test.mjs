@@ -4,7 +4,14 @@ import { readFile } from "node:fs/promises";
 import ts from "typescript";
 
 const source = await readFile(new URL("./goalManager.ts", import.meta.url), "utf8");
-const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+const transpile = source => ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+const asModule = code => `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`;
+const observationUrl = asModule(transpile(await readFile(new URL("../../engine/pipeline/observationIdentity.ts", import.meta.url), "utf8")));
+const knowledgeUrl = asModule(transpile(await readFile(new URL("../../engine/pipeline/knowledgeRuntime.ts", import.meta.url), "utf8"))
+  .replace('"./observationIdentity"', JSON.stringify(observationUrl)));
+const resumeSource = await readFile(new URL("../../engine/pipeline/modelResume.ts", import.meta.url), "utf8");
+const resumeUrl = asModule(transpile(resumeSource).replace('"./knowledgeRuntime"', JSON.stringify(knowledgeUrl)).replace('"./observationIdentity"', JSON.stringify(observationUrl)));
+const compiled = transpile(source).replace('"../../engine/pipeline/modelResume"', JSON.stringify(resumeUrl));
 const { GoalManager } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => {
@@ -392,10 +399,14 @@ test("asynchronous persistence failures remain visible until the latest disk wri
   assert.equal(manager.getSnapshot().persistenceError, undefined);
   manager.flush();
   manager.flush();
-  writes[3].resolve();
-  await tick();
+  assert.equal(writes.length, 3, "later writes wait for the old write to settle");
+  let drained = false;
+  const waiting = manager.waitForWrites().then(() => { drained = true; });
   writes[2].reject(new Error("older failed write"));
   await tick();
+  assert.equal(drained, false, "workspace close must wait for queued manager writes too");
+  writes[3].resolve();
+  await waiting;
   assert.equal(manager.getSnapshot().persistenceError, undefined);
 });
 
@@ -487,4 +498,198 @@ test("text review stays in the blocked goal across restart without invoking the 
   assert.equal(session(restored, id).status, "blocked");
   assert.deepEqual(restored.getSnapshot().records[id].evidenceReview, report);
   assert.equal(calls, 1);
+});
+
+function modelBlocked(request, tokensUsed = 25) {
+  return { status: "blocked", elapsedMs: 0, tokensUsed, attempts: 1, usageEstimated: true,
+    checkpoint: { target: request.target, objective: request.objective, track: request.track, visitedPaths: ["fixed-path"], actionFingerprints: ["executed"], blockedReasons: [],
+      modelResume: { version: 1, binding: { ...request.resumeBinding }, cursor: "planning", context: {
+        track: request.track, attempts: 1, history: [], summary: "",
+        state: { attemptedKbPaths: ["fixed-path"], executedActionFingerprints: ["executed"], unknownMcpInvocations: ["unknown-call"] },
+      } },
+    } };
+}
+async function blockedManager(runner, saved = storage(), budget) {
+  const manager = new GoalManager(runner || (async (request, callbacks) => callbacks.onRunProgress(modelBlocked(request))), saved, undefined, "fixture-workspace");
+  const id = manager.submit("fixture.bin", "fixed original objective", "blue", budget);
+  await tick();
+  await manager.flush();
+  assert.equal(manager.canResume(id), true);
+  return { manager, saved, id };
+}
+
+test("resume invalidates durably before dispatch, queues once, and a crash in the gap stays cancelled", async () => {
+  const runs = [];
+  const { manager, saved, id } = await blockedManager(async (request, callbacks) => { runs.push({ request, callbacks }); callbacks.onRunProgress(modelBlocked(request)); });
+  const write = saved.setItem;
+  const gate = deferred();
+  saved.setItem = (key, value) => { write(key, value); return gate.promise; };
+  const pending = manager.resume(id);
+  assert.equal(manager.canResume(id), false);
+  assert.equal(await manager.resume(id), false);
+  assert.equal(runs.length, 1);
+  const disk = JSON.parse(saved.getItem("reverselab_goals_v2"));
+  assert.equal(disk.records[id].progress.checkpoint.modelResume, undefined);
+  assert.equal(disk.records[id].originalRequest.generation, 1);
+  const interrupted = new GoalManager(async () => assert.fail("restoration dispatched"), saved, undefined, "fixture-workspace");
+  assert.equal(session(interrupted, id).status, "cancelled");
+  assert.equal(interrupted.canResume(id), false);
+  gate.resolve();
+  assert.equal(await pending, true);
+  await tick();
+  assert.equal(runs.length, 2);
+  assert.equal(runs[1].request.modelResume.binding.generation, 1);
+  assert.equal(runs[1].request.revision, 0);
+  assert.equal(manager.canResume(id), true, "a second model block gets a new continuation");
+  const record = JSON.stringify(manager.getSnapshot().records[id]);
+  runs[0].callbacks.onToken("late old text");
+  runs[0].callbacks.onRunProgress(progress("completed"));
+  assert.equal(JSON.stringify(manager.getSnapshot().records[id]), record);
+  await manager.flush();
+});
+
+test("late resumed steps cannot access a removed Goal", async () => {
+  let latestCallbacks;
+  const { manager, id } = await blockedManager(async (request, callbacks) => {
+    latestCallbacks = callbacks;
+    callbacks.onRunProgress(modelBlocked(request));
+  });
+  assert.equal(await manager.resume(id), true);
+  await tick();
+  manager.remove(id);
+  assert.doesNotThrow(() => latestCallbacks.onStepNode({
+    id: "late-step", parentId: "saved-parent", parentIds: ["saved-parent"],
+    agentId: "model", title: "Late step", status: "done", timestamp: Date.now(),
+  }));
+  assert.equal(manager.getSnapshot().records[id], undefined);
+  await manager.flush();
+});
+
+test("failed continuation persistence never dispatches even after double click", async () => {
+  let calls = 0;
+  const { manager, saved, id } = await blockedManager(async (request, callbacks) => { calls++; callbacks.onRunProgress(modelBlocked(request)); });
+  saved.setItem = async () => { throw new Error("disk unavailable"); };
+  assert.deepEqual(await Promise.all([manager.resume(id), manager.resume(id)]), [false, false]);
+  assert.equal(calls, 1);
+  assert.equal(manager.getSnapshot().persistenceError, "disk unavailable");
+  assert.equal(session(manager, id).status, "blocked");
+  assert.equal(manager.canResume(id), false);
+  await manager.flush();
+});
+
+test("manual resume budgets accumulate active runtime and tokens, excluding blocked downtime", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const runs = [];
+  const saved = storage();
+  const runner = async (request, callbacks) => { runs.push(request); clock += 100; callbacks.onRunProgress(modelBlocked(request)); };
+  let { manager, id } = await blockedManager(runner, saved, { maxTokens: 100, maxDurationMs: 1000 });
+  assert.equal(manager.getSnapshot().records[id].progress.elapsedMs, 100);
+  clock += 24 * 60 * 60 * 1000;
+  manager = new GoalManager(runner, saved, undefined, "fixture-workspace");
+  assert.equal(await manager.resume(id), true); await tick();
+  assert.deepEqual(runs[1].budget, { maxTokens: 75, maxDurationMs: 900 });
+  assert.equal(manager.getSnapshot().records[id].progress.elapsedMs, 200);
+  assert.equal(manager.getSnapshot().records[id].progress.tokensUsed, 50);
+  assert.equal(manager.getSnapshot().records[id].progress.usageEstimated, true);
+  clock += 999999;
+  assert.equal(await manager.resume(id), true); await tick();
+  assert.deepEqual(runs[2].budget, { maxTokens: 50, maxDurationMs: 800 });
+  assert.equal(runs[2].generation, 2);
+  assert.equal(runs[2].revision, 0);
+  assert.equal(runs[2].objective, "fixed original objective");
+  assert.equal(await manager.resume(id), true); await tick();
+  assert.equal(manager.getSnapshot().records[id].progress.tokensUsed, 100);
+  assert.equal(manager.canResume(id), false);
+  assert.equal(await manager.resume(id), false);
+  await manager.flush();
+});
+
+test("legacy, tampered identity, invalid snapshots and exhausted or stopped goals cannot resume", async () => {
+  const { saved, id } = await blockedManager();
+  const pristine = JSON.parse(saved.getItem("reverselab_goals_v2"));
+  for (const mutate of [
+    value => delete value.records[id].originalRequest,
+    value => delete value.records[id].progress.checkpoint.modelResume,
+    value => value.records[id].progress.checkpoint.modelResume.version = 0,
+    value => value.records[id].progress.checkpoint.modelResume.context.state = {},
+    value => value.records[id].progress.checkpoint.modelResume.binding.generation++,
+    value => value.records[id].originalRequest.originalObjective = "changed objective",
+    value => value.sessions[0].target = "another.bin",
+    value => value.sessions[0].track = "red",
+    value => value.records[id].originalRequest.workspace = "another-workspace",
+    value => value.records[id].originalRequest.budget = { maxTokens: 25 },
+    value => value.records[id].originalRequest.budget = { maxDurationMs: 0 },
+    value => value.records[id].progress.tokensUsed = -1,
+    value => value.records[id].progress.elapsedMs = "unknown",
+    ...["cancelled", "completed", "exhausted", "running", "queued"].map(status => value => value.sessions[0].status = status),
+  ]) {
+    const value = JSON.parse(JSON.stringify(pristine)); mutate(value);
+    const restored = new GoalManager(async () => assert.fail("unsafe continuation dispatched"), storage([["reverselab_goals_v2", JSON.stringify(value)]]), undefined, "fixture-workspace");
+    assert.equal(restored.canResume(id), false);
+    assert.equal(await restored.resume(id), false);
+  }
+});
+
+test("cancellation during durable invalidation does not dispatch the consumed continuation", async () => {
+  let calls = 0;
+  const { manager, saved, id } = await blockedManager(async (request, callbacks) => { calls++; callbacks.onRunProgress(modelBlocked(request)); });
+  const gate = deferred(), write = saved.setItem;
+  saved.setItem = (key, value) => { write(key, value); return gate.promise; };
+  const pending = manager.resume(id);
+  manager.cancel(id);
+  gate.resolve();
+  assert.equal(await pending, false);
+  assert.equal(calls, 1);
+  assert.equal(session(manager, id).status, "cancelled");
+  assert.equal(manager.canResume(id), false);
+  await manager.flush();
+});
+
+test("cancellation of a resumed run retains evidence and rejects late callbacks", async () => {
+  const gate = deferred();
+  let resumedCallbacks;
+  const { manager, id } = await blockedManager(async (request, callbacks) => {
+    if (!request.generation) { callbacks.onToken("original evidence"); callbacks.onDeliverables({ summary: "saved tool output" }); callbacks.onRunProgress(modelBlocked(request)); return; }
+    resumedCallbacks = callbacks;
+    callbacks.onToken("resumed partial text"); callbacks.onRunProgress({ ...progress("running"), tokensUsed: 3 });
+    await gate.promise;
+    callbacks.onToken("late text"); callbacks.onRunProgress(progress("completed"));
+  });
+  assert.equal(await manager.resume(id), true);
+  manager.cancel(id); gate.resolve(); await tick();
+  const record = manager.getSnapshot().records[id];
+  assert.equal(record.messages[1].content, "original evidence");
+  assert.equal(record.messages.at(-1).content, "resumed partial text");
+  assert.equal(record.deliverables.summary, "saved tool output");
+  assert.equal(record.progress.tokensUsed, 28);
+  assert.equal(record.progress.status, "cancelled");
+  assert.equal(manager.canResume(id), false);
+  resumedCallbacks.onToken("even later");
+  assert.equal(manager.getSnapshot().records[id].messages.at(-1).content, "resumed partial text");
+  await manager.flush();
+});
+
+test("revision remains separate from resume generation and retains the manager-owned original objective", async () => {
+  const gate = deferred();
+  const runs = [];
+  const saved = storage();
+  const manager = new GoalManager(async (request, callbacks) => {
+    runs.push(request);
+    if (!request.revision) await gate.promise;
+    callbacks.onRunProgress(modelBlocked(request));
+  }, saved, undefined, "fixture-workspace");
+  const id = manager.submit("fixture.bin", "first objective", "blue");
+  manager.steer(id, "check the signature"); gate.resolve(); await tick();
+  assert.equal(manager.canResume(id), true);
+  const before = manager.getSnapshot().records[id].originalRequest;
+  assert.equal(before.originalObjective, "first objective");
+  assert.equal(before.revision, 1);
+  assert.equal(before.generation, 0);
+  assert.equal(await manager.resume(id), true); await tick();
+  assert.equal(runs.at(-1).revision, 1);
+  assert.equal(runs.at(-1).generation, 1);
+  assert.equal(runs.at(-1).objective, before.objective);
+  assert.equal(runs.at(-1).resumeBinding.originalObjective, "first objective");
+  await manager.flush();
 });

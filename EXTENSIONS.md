@@ -37,7 +37,11 @@ Installations are identified by source, package ID, version, and digest. Stable 
 
 Knowledge contains documents, methods, domains, networks, and optional tool bindings. `red` and `blue` retain independent entrypoints; `shared` is available to either. `both` selects across installed tracks. Domains come from installed data.
 
-Typed relations include `depends_on`, `enables`, `composes_with`, `defends`, `detects`, `verifies`, and `conflicts`. Conditions use `all`, `any`, `not`, and evidence predicates. The validator provides three-valued evaluation where missing evidence is unknown. These records are available to routing and Goal context; this does not promise that every graph is compiled into a complete condition-driven execution plan. Legacy document-network mappings record their provenance and preserve original articles.
+Typed relations include `depends_on`, `enables`, `composes_with`, `defends`, `detects`, `verifies`, and `conflicts`. Conditions use `all`, `any`, `not`, and evidence predicates. Before dispatch, actions annotated with a source-qualified `methodId` must satisfy track, tool, evidence, condition, dependency and conflict gates. Independent actions can run in parallel and join through explicit DAG dependencies; conceptual relations alone do not impose order. This is not an automatic compiler for arbitrary knowledge graphs. Legacy document-network mappings retain their provenance and original articles.
+
+Only successful, target-bound tool observations create evidence; declared `produces` fields remain expectations. Missing evidence is unknown, omitted states are unverified, and conflicting claims retain their sources instead of using last-write-wins. Replanning retains failed paths. Exact successful outputs may be reused only with a measured target version and unchanged goal, track, knowledge pins, schemas and inputs; reused outputs retain their original node and are marked historical. Unknown MCP outcomes are never automatically replayed. Blue verification checks the requested prevention, detection, containment and recovery objectives and records residual gaps.
+
+Website navigation, article counts, English includes and LLM indexes validate the same v1 package as desktop/MCP. Only declared documents, navigation READMEs and allowed static assets are published. The public knowledge index records portable package identity, content hashes and typed relations. Synthetic runtime regressions are not BLA/REA benchmark results or live-target validation.
 
 ## Storage, updates, and export
 
