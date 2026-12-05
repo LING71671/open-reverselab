@@ -320,7 +320,9 @@ mod execution_tests {
             Some(root.to_str().unwrap().into()), None,
         ).await.unwrap();
         let report = Path::new(saved["report_path"].as_str().unwrap());
-        assert!(report.starts_with(metadata.join("reports/legacy")));
+        assert!(report.canonicalize().unwrap().starts_with(
+            metadata.join("reports/legacy").canonicalize().unwrap()
+        ));
         assert!(fs::read_to_string(report).unwrap().contains("fixture-flag"));
         assert_eq!(fs::read_to_string(saved["script_path"].as_str().unwrap()).unwrap(), "print('fixture')");
     }
