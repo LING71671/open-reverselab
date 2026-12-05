@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -40,11 +40,12 @@ test("legacy report endpoint stores repeated saves separately in the configured 
   };
   const [first, second] = await Promise.all([report, { ...report, summary: "second summary" }]
     .map(input => request("/api/system/save-report", input)));
+  const canonicalRoot = await realpath(root);
   for (const result of [first, second]) {
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.equal(result.body.status, "saved");
-    assert.equal(path.dirname(path.dirname(result.body.report_path)), path.join(root, ".reverselab", "reports", "legacy"));
-    assert.equal(path.dirname(path.dirname(result.body.script_path)), path.join(root, ".reverselab", "exports", "legacy"));
+    assert.equal(path.dirname(path.dirname(result.body.report_path)), path.join(canonicalRoot, ".reverselab", "reports", "legacy"));
+    assert.equal(path.dirname(path.dirname(result.body.script_path)), path.join(canonicalRoot, ".reverselab", "exports", "legacy"));
     assert.equal(await readFile(result.body.script_path, "utf8"), report.script);
   }
   assert.notEqual(first.body.report_path, second.body.report_path);

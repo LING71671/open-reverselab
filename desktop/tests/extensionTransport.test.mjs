@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, afterEach, test } from "node:test";
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile, rm, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -38,7 +38,8 @@ test("a new native workspace opens with no history and later restores saved goal
   });
   const root = path.join(temporary, "workspace-新建");
   const created = await nativeBridge.workspace({ action: "create", root });
-  assert.equal(created.root, root);
+  const canonicalRoot = await realpath(root);
+  assert.equal(created.root, canonicalRoot);
   assert.equal(await nativeBridge.workspace({ action: "load", root }), null);
   assert.equal((await nativeBridge.workspace({ action: "open", root })).id, created.id);
   assert.equal(await nativeBridge.workspace({ action: "load", root }), null);
@@ -47,9 +48,9 @@ test("a new native workspace opens with no history and later restores saved goal
   assert.deepEqual(await nativeBridge.workspace({ action: "load", root }), snapshot);
   const report = { workspaceRoot: root, target: "sample.txt", summary: "fixture", script: "print(1)" };
   const legacy = await nativeBridge.saveReport(report);
-  assert.equal(path.dirname(path.dirname(legacy.report_path)), path.join(root, ".reverselab", "reports", "legacy"));
+  assert.equal(path.dirname(path.dirname(legacy.report_path)), path.join(canonicalRoot, ".reverselab", "reports", "legacy"));
   const bound = await nativeBridge.saveReport({ ...report, goalId: "draft" });
-  assert.equal(bound.report_path, path.join(root, ".reverselab", "reports", "draft", "blue-1", "analysis.md"));
+  assert.equal(bound.report_path, path.join(canonicalRoot, ".reverselab", "reports", "draft", "blue-1", "analysis.md"));
   assert.equal(http.mock.callCount(), 0);
 });
 
