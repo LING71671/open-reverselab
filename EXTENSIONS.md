@@ -61,6 +61,8 @@ The client rediscovers schemas before invocation and can reject an expected-sche
 
 Knowledge stays readable without MCP, and generic MCP connections work without a knowledge pack. Bindings associate methods with capabilities and discovered tools. Package metadata and articles remain task data, not host instructions.
 
+The optional examples in `.mcp.optional.example.json` also include Floo (`floo`), a remote Streamable HTTP MCP server at `https://api.getfloo.com/mcp`. Floo is an optional platform and deploy MCP for agent workflows: it lets an agent build and run production web apps (hosting, Postgres, auth, scheduled jobs, and storage) through its 40 tools. It is not enabled by the default `.mcp.json`; copy the `floo` entry over and set the `FLOO_KEY` environment variable to your Floo API key (or sign in with OAuth) before use. See https://getfloo.com/docs/guides/mcp.
+
 ## Author and verify
 
 Use [create-reverselab-extension](tools/skills/create-reverselab-extension/SKILL.md) for packs, MCP descriptors, and catalogs. Its portable helper copies the runtime validator and uses Python 3.11+ without external dependencies:

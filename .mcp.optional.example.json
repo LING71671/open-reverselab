@@ -17,6 +17,13 @@
         "DEFAULT_LLM_PROVIDER": "none",
         "PUPPETEER_HEADLESS": "false"
       }
+    },
+    "floo": {
+      "type": "http",
+      "url": "https://api.getfloo.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${FLOO_KEY}"
+      }
     }
   }
 }
