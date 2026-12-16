@@ -18,6 +18,14 @@ Desktop workspaces · red / blue / both · Parallel Goals · Knowledge base · M
 
 </div>
 
+## A note from the author
+
+Honestly, now that Open ReverseLab has come this far, I'm a little unsure where to take it next.
+
+I started by bringing reverse engineering tools together, then added the knowledge base, MCP, AI agents, and finally the desktop app. I've tried just about everything I could think of. I don't see much point in piling on more features.
+
+I haven't had much time to maintain the desktop app either, so… I'm going to set the project aside for a while.
+
 ## Sponsors
 
 <table width="100%">
